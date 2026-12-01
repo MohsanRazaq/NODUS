@@ -8,3 +8,6 @@ __pycache__/
 .DS_Store
 testing.json # for  testing results
 test.py
+road.md
+docs/project_mvp.txt
+docs/project_prompt.txt
