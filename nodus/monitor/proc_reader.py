@@ -1,7 +1,18 @@
 
-import os
+import os,re
 from datetime import datetime
 
+SENSITIVE_FLAGS={
+    "--password", "-p", "--passwd", "--pass",
+    "--api-key", "--apikey", "--api_key",
+    "--token", "--auth-token", "--access-token", "--secret", "--key",
+}
+SENSITIVE_KEY_PATTERN = re.compile(
+    r"^(.*?(?:password|passwd|pass|api[-_]?key|token|secret|auth))(=(.+))?$",
+    re.IGNORECASE,
+)
+
+BEARER_PATTERN = re.compile(r"(Bearer\s+)\S+", re.IGNORECASE)
 
 def parse_proc_status(pid):
     metadata = {
@@ -50,8 +61,71 @@ def parse_proc_status(pid):
 
     except (OSError, ValueError, IndexError):
         return None
+    
+    
+def redact_cmdline(cmdline):
+    if not cmdline:
+        return []
+    
+    redacted=[]
+    redact_next=False
+    
+    for arg in  cmdline:
+        if not isinstance(arg,str):
+            redacted.append(str(arg))
+            redact_next=False
+            continue
+        if redact_next:
+            redacted.append("[REDACTED]")
+            redact_next=False
+            continue
+        lower_arg=arg.lower()
+        if lower_arg in SENSITIVE_FLAGS:
+            redacted.append(arg)
+            redact_next=True
+            continue
+        
+        match=SENSITIVE_KEY_PATTERN.match(arg)
+        if match and match.group(2) is not None:
+            key_part=match.group(1)
+            redacted.append(f"{key_part}=[Redacted]")
+            continue
+        
+        cleaned=BEARER_PATTERN.sub(r"\1[REDACTED]",arg)
+        redacted.append(cleaned)
+        
+    return redacted
+def read_process_execution(pid):
+        data={'exe_path': None,'cmdline':[],'errors':{}}
+        
+        try:
+            data['exe_path']=(os.readlink(f'/proc/{pid}/exe'))
+        except (FileNotFoundError,ProcessLookupError):
+            data["exe_path"]=None
+            data["errors"]['exec']="not found/incomplete"
+        except PermissionError:
+            data["exe_path"]=None
+            data["errors"]['exec']="permission  not granted"
+            
+            
+        try:
+            with open(f'/proc/{pid}/cmdline','rb') as f:
+                raw=f.read()
+                if raw==b'':
+                    data["cmdline"]=[]
+                    
+                else:
+                    data["cmdline"]=[p.decode('utf-8',errors='replace') for p in raw.rstrip(b'\x00').split(b"\x00")]
+                    
 
-
+                
+        except (FileNotFoundError, ProcessLookupError):
+            data["errors"]['cmdline']="not found/incomplete"
+            data["cmdline"]=[]   
+        except PermissionError:
+            data["errors"]['cmdline']="permission not granted"
+            
+        return data
 
 def get_snapshot():
     processes = []
@@ -69,6 +143,10 @@ def get_snapshot():
             if proc_data is None:
                 unreadable_pids.add(int(item))
             else:
+                exec_info = read_process_execution(int(item))
+                proc_data["exe_path"] = exec_info["exe_path"]
+                proc_data["cmdline"] = exec_info["cmdline"]
+                proc_data["exec_errors"] = exec_info["errors"]
                 processes.append(proc_data)
 
     except OSError:

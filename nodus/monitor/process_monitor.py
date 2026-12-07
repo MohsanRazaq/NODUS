@@ -4,7 +4,7 @@ import os
 import time
 from pathlib import Path
 from nodus.monitor.agent_comparator import compare_agent_descendants
-from nodus.monitor.proc_reader import get_snapshot
+from nodus.monitor.proc_reader import get_snapshot,read_process_execution,redact_cmdline
 from nodus.monitor.process_tree import (
     build_process_tree,
     get_ancestor_chain,
@@ -39,6 +39,8 @@ class ProcessMonitor:
     
     def compare_agent_descendants(self, agent_pid, previous, current):
         return compare_agent_descendants(agent_pid, previous, current)
+    def get_process_execution(self,pid):
+        return read_process_execution(pid)
 
     def calculate_cpu_percent(self, previous, changes, elapsed_time):
         clock_ticks = os.sysconf("SC_CLK_TCK")
@@ -70,7 +72,8 @@ class ProcessMonitor:
                 for process in changes[event_type]:
                     record = {
                         "event": event_type,**process }
-
+                    if "cmdline" in record:
+                        record['cmdline']=redact_cmdline(record["cmdline"])
                     log_file.write(json.dumps(record) + "\n")
 
     def run_once(self, interval=5):
