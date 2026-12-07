@@ -9,7 +9,7 @@ The project is currently under active development.
 ## Project Goals
 
 - Monitor Linux processes and their lifecycle.
-- Track process creation, termination, and PID reuse.
+- Track process creation, termination, PID reuse, and binary replacements (`execve()`).
 - Reconstruct process trees and parent-child relationships.
 - Attribute descendant processes to monitored AI agents.
 - Detect descendants that survive after losing their relationship with an agent.
@@ -19,7 +19,7 @@ The project is currently under active development.
 
 ### Process Monitoring
 
-NODUS collects process metadata through Linux `/proc`, including:
+NODUS collects process metadata and execution details through Linux `/proc`, including:
 
 - PID and PPID
 - Process name and state
@@ -28,16 +28,17 @@ NODUS collects process metadata through Linux `/proc`, including:
 - CPU time counters
 - Virtual memory and resident memory information
 - Process identity using `(PID, starttime_ticks)`
+- Executable path (`/proc/<pid>/exe`) and command-line arguments (`/proc/<pid>/cmdline`)
 
 ### Process Identity and Lifecycle Detection
 
-Linux can reuse PIDs after processes terminate. NODUS therefore identifies processes using both PID and start time.
+Linux can reuse PIDs after processes terminate, and a persistent process can replace its binary via `execve()`. NODUS therefore identifies processes using both PID and start time, and compares `exe_path` across snapshots for persistent processes.
 
 The snapshot comparator currently classifies:
 
 - New processes
 - Exited processes
-- Persistent processes
+- Persistent processes (including `exec_changed`, `prev_exe_path`, and `exec_uncertain` flags when execution state cannot be confirmed)
 - PID reuse
 - Uncertain observations
 
@@ -61,18 +62,18 @@ NODUS compares process descendants across snapshots to identify:
 
 Detached descendants are particularly important: a child process can survive after its parent terminates and become reparented to another process.
 
-### Snapshot Reliability
+### Snapshot Reliability and Secret Redaction
 
-Reading `/proc` is not an atomic operation. Processes can terminate or become inaccessible during collection.
+Reading `/proc` is not an atomic operation. Processes can terminate, replace binaries, or become inaccessible during collection.
 
 NODUS therefore tracks:
 
 - Successfully collected process records
-- Unreadable PIDs
+- Unreadable PIDs and execution-read errors (`exec` and `cmdline`)
 - Whether `/proc` enumeration completed
-- Uncertain lifecycle observations
+- Uncertain lifecycle and execution observations
 
-This helps avoid treating every missing process record as confirmed termination.
+In addition, NODUS redacts sensitive command-line flags, credentials, and bearer tokens before writing event logs to disk.
 
 ### CPU Telemetry
 
@@ -117,7 +118,7 @@ NODUS/
 Clone the repository:
 
 ```bash
-git clone https://github.com/MohsanRazaq/NODUS.git
+git clone [https://github.com/MohsanRazaq/NODUS.git](https://github.com/MohsanRazaq/NODUS.git)
 cd NODUS
 ```
 
@@ -140,15 +141,17 @@ Run NODUS:
 python main.py
 ```
 
-The monitor collects two process snapshots, compares them, calculates CPU utilization, and records events in `testing.jsonl`.
+The monitor collects two process snapshots, compares them, calculates CPU utilization, redacts sensitive command-line arguments, and records events in `testing.jsonl`.
 
 ## Testing
 
 Run the unit and integration tests:
 
 ```bash
-python -m unittest discover -s tests -v
+python -m pytest
 ```
+
+*(Or `python -m unittest discover -s tests -v`.)*
 
 Run the manual Linux process-reparenting experiment:
 
@@ -168,6 +171,9 @@ The project is being developed incrementally.
 
 - [x] Linux `/proc` process collection
 - [x] Process identity and PID reuse detection
+- [x] Executable path (`exe_path`) and command-line (`cmdline`) telemetry
+- [x] Persistent `execve()` change and uncertainty detection
+- [x] Pre-logging command-line secret redaction
 - [x] Process tree construction
 - [x] Ancestor and descendant discovery
 - [x] Snapshot comparison
@@ -175,7 +181,8 @@ The project is being developed incrementally.
 - [x] Agent descendant attribution
 - [x] Detached descendant detection
 - [x] Snapshot uncertainty tracking
-- [ ] Agent execution behavior telemetry
+- [ ] Child-process behavior and execution history tracking
+- [ ] Agent instrumentation and correlation
 - [ ] Suspicious behavior identification
 - [ ] Runtime security policy engine
 - [ ] Security enforcement mechanisms
@@ -195,3 +202,4 @@ NODUS is not yet a production-ready security enforcement system. Detection, poli
 ## License
 
 See [LICENSE](LICENSE).
+````[cite: 1, 2]
