@@ -19,10 +19,11 @@ DEFAULT_OUTPUT_FILE = PROJECT_ROOT / "testing.jsonl"
 
 class ProcessMonitor:
 
-    def __init__(self, output_file=DEFAULT_OUTPUT_FILE):
+    def __init__(self, output_file=DEFAULT_OUTPUT_FILE,correlator=None):
         
         self.output_file = Path(output_file)
         self.execution_history={}
+        self.correlator=correlator
 
     def get_snapshot(self):
         return get_snapshot()
@@ -68,7 +69,8 @@ class ProcessMonitor:
             process["cpu_percent"] = (
                 cpu_delta / (clock_ticks * elapsed_time)) * 100
 
-    def record_execution_history(self,processes):
+    def record_execution_history(self,processes,event_monotonic=None):
+        now_mono=time.monotonic() if event_monotonic is None else event_monotonic
         for proc in processes:
             identity=proc.get("process_identity")
             if not identity:
@@ -76,13 +78,28 @@ class ProcessMonitor:
             
             safe_cmdline=redact_cmdline(proc.get("cmdline",[]))
             
+            if self.correlator is not None:
+                corr=self.correlator.correlate(proc,event_monotonic=now_mono)
+                operation_id=corr.operation_id
+                correlation_status=corr.status
+                correlation_reason=corr.reason
+                
+            else:
+                operation_id=None
+                correlation_status="uncorrelated"
+                correlation_reason="no_correlator_configured"
+            
             entry={
                 "timestamp":proc.get("timestamp"),
-                "PIP": proc.get("PID"),
+                "PID": proc.get("PID"),
                 "PPID":proc.get("PPID"),
                 "exe_path":proc.get("exe_path"),
                 "cmdline":safe_cmdline,
-                "exec_changed": proc.get("exec_changed",False)
+                "exec_changed": proc.get("exec_changed",False),
+                "operation_id":operation_id,
+                "correlation_status":correlation_status,
+                "correlation_reason":correlation_reason,
+                
             }
             history=self.execution_history.setdefault(identity,[])
             
@@ -92,7 +109,11 @@ class ProcessMonitor:
             last=history[-1]
             if (last["exe_path"]!=entry["exe_path"]
                 or last["cmdline"]!=entry["cmdline"]
-                or last["PPID"]!=entry["PPID"]):
+                or last["PPID"]!=entry["PPID"]
+                or last["operation_id"]!=entry["operation_id"]
+                or last["correlation_status"]!=entry["correlation_status"]
+                
+                ):
                 history.append(entry)
     
     def log_events(self, changes):
@@ -112,7 +133,24 @@ class ProcessMonitor:
         time.sleep(interval)
 
         current = self.get_snapshot()
-        elapsed_time = time.monotonic() - start_time
+        cycle_mono=time.monotonic()
+        elapsed_time = cycle_mono - start_time
+        
+        if (
+            self.correlator is not None
+            and getattr(self.correlator.tracker,"agent_pid",None) is not None
+            and hasattr(self.correlator,"set_descendant_identities")
+        ):
+            descendants=self.get_descendants(
+                self.correlator.tracker.agent_pid,
+                current.get("processes",[]),
+            )
+            descendant_ids={
+                p.get("process_identity")
+                for p in descendants if p.get("process_identity") is not None
+            }
+            self.correlator.set_descendant_identities(descendant_ids)
+                    
 
         changes = self.compare_snapshots(previous, current)
 
