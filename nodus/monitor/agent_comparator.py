@@ -67,12 +67,7 @@ def compare_agent_descendants(agent_pid, previous, current):
 
     # Neither snapshot contains the agent.
     if previous_agent is None and current_agent is None:
-        if (
-            not previous["complete"]
-            or not current["complete"]
-            or agent_pid in previous["unreadable_pids"]
-            or agent_pid in current["unreadable_pids"]
-        ):
+        if (not previous["complete"]or not current["complete"]or agent_pid in previous["unreadable_pids"]or agent_pid in current["unreadable_pids"]):
             return empty_result("unknown")
 
         return empty_result("not_found")
@@ -230,9 +225,31 @@ def compare_agent_descendants(agent_pid, previous, current):
         else:
             result["exited"].append(process)
 
-    result["persistent"] = [
-        current_map[identity]
-        for identity in persistent_ids
-    ]
-
+    persistent__entries=[]
+    for identity in persistent_ids:
+        prev_proc=previous_map[identity]
+        curr_proc=current_map[identity]
+        entry=dict(curr_proc)
+        
+        parent_changed=prev_proc.get("PPID")!=curr_proc.get("PPID")
+        entry["parent_changed"]=parent_changed
+        if parent_changed:
+            entry["prev_ppid"]=prev_proc.get("PPID")
+            
+        prev_exe=prev_proc.get("exe_path")
+        curr_exe=curr_proc.get("exe_path")
+        
+        if prev_exe is not None and  curr_exe is not None and prev_exe!=curr_exe:
+            entry["exec_changed"]=True
+            entry["prev_exe_path"]=prev_exe
+        else:
+            entry.setdefault("exec_changed",False)
+            
+        entry["cmdline_changed"]=prev_proc.get("cmdline")!=curr_proc.get("cmdline")
+        persistent__entries.append(entry)
+        
+    result["persistent"]=persistent__entries
     return result
+            
+            
+            

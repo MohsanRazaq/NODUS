@@ -99,6 +99,7 @@ try:
         previous,
         current
     )
+    assert result is not None, "Failed to compare agent descendants"
 
     print("\nAFTER:")
     print("Agent event:", result["agent_event"])

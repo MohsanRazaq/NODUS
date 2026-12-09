@@ -20,7 +20,9 @@ DEFAULT_OUTPUT_FILE = PROJECT_ROOT / "testing.jsonl"
 class ProcessMonitor:
 
     def __init__(self, output_file=DEFAULT_OUTPUT_FILE):
+        
         self.output_file = Path(output_file)
+        self.execution_history={}
 
     def get_snapshot(self):
         return get_snapshot()
@@ -66,6 +68,33 @@ class ProcessMonitor:
             process["cpu_percent"] = (
                 cpu_delta / (clock_ticks * elapsed_time)) * 100
 
+    def record_execution_history(self,processes):
+        for proc in processes:
+            identity=proc.get("process_identity")
+            if not identity:
+                continue
+            
+            safe_cmdline=redact_cmdline(proc.get("cmdline",[]))
+            
+            entry={
+                "timestamp":proc.get("timestamp"),
+                "PIP": proc.get("PID"),
+                "PPID":proc.get("PPID"),
+                "exe_path":proc.get("exe_path"),
+                "cmdline":safe_cmdline,
+                "exec_changed": proc.get("exec_changed",False)
+            }
+            history=self.execution_history.setdefault(identity,[])
+            
+            if not history:
+                history.append(entry)
+                continue
+            last=history[-1]
+            if (last["exe_path"]!=entry["exe_path"]
+                or last["cmdline"]!=entry["cmdline"]
+                or last["PPID"]!=entry["PPID"]):
+                history.append(entry)
+    
     def log_events(self, changes):
         with self.output_file.open("a", encoding="utf-8") as log_file:
             for event_type in ["new", "reuse", "exited", "persistent"]:
@@ -88,6 +117,7 @@ class ProcessMonitor:
         changes = self.compare_snapshots(previous, current)
 
         self.calculate_cpu_percent(previous, changes, elapsed_time)
+        self.record_execution_history(current["processes"])
         self.log_events(changes)
 
         return changes
