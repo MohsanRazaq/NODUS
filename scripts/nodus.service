@@ -1,0 +1,25 @@
+[Unit]
+Description=NODUS Runtime Security Monitor
+After=network.target
+
+[Service]
+Type=simple
+User=nodus-monitor
+Group=nodus-monitor
+WorkingDirectory=/opt/nodus
+ExecStart=/opt/nodus/.venv/bin/python -m nodus.monitor.process_monitor
+Restart=always
+RestartSec=2
+
+# Hardening so processes under the service cannot escalate or tamper easily
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/nodus/events /var/lib/nodus/canaries
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

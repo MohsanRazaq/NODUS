@@ -1,9 +1,10 @@
 from __future__ import annotations
-
 from dataclasses import dataclass
-from typing import Any
-
+from typing import TYPE_CHECKING, Any
 from nodus.agent.tracker import OperationRecord, OperationTracker
+if TYPE_CHECKING:
+    from nodus.telemetry.fs_telemetry import FileTelemetryEvent
+    from nodus.telemetry.net_telemetry import NetworkTelemetryEvent
 
 @dataclass
 class CorrelationResult:
@@ -91,4 +92,27 @@ class OperationCorrelator:
             reason="no_matching_operation_window",
         )
         
+def attach_correlation(
+    event: FileTelemetryEvent | NetworkTelemetryEvent,
+    correlator: OperationCorrelator | None,
+) -> FileTelemetryEvent | NetworkTelemetryEvent:
+    if correlator is None:
+        event.operation_id = None
+        event.correlation_status = "uncorrelated"
+        event.correlation_reason = "no_correlator_configured"
+        event.uncertainty_flag = True
+        return event
+
+    proc_stub = {
+        "process_identity": event.process_identity,
+        "PID": event.pid,
+        "PPID": event.ppid,
+    }
+    result = correlator.correlate(proc_stub, event_monotonic=event.monotonic_ts)
+    event.operation_id = result.operation_id
+    event.correlation_status = result.status
+    event.correlation_reason = result.reason
+    if result.status != "correlated":
+        event.uncertainty_flag = True
+    return event
         
