@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import os
 import signal
+import subprocess
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping, Sequence
 
+from nodus.agent.launcher import AgentLauncher, AgentProcess
 from nodus.enforcement.boundary import BoundaryConfig
 from nodus.enforcement.dmz import DMZSession
 from nodus.enforcement.gate import ExecutionGate
@@ -63,6 +65,9 @@ class NodusRuntime:
         pid = os.getpid()
         self.process_identity = process_identity or (pid, 0)
         self.active = False
+        self.agent_user = "nodus-agent"
+        self.agent_launcher: AgentLauncher | None = None
+        self.agent_processes: list[AgentProcess] = []
         self._prev_sigint: Any = None
         self._prev_sigterm: Any = None
 
@@ -176,6 +181,101 @@ class NodusRuntime:
             )
             raise
 
+    def launch_agent(
+        self,
+        command: Sequence[str],
+        *,
+        event_payload: dict[str, Any] | None = None,
+        env: Mapping[str, str] | None = None,
+        stdin: int | None = subprocess.DEVNULL,
+        stdout: int | None = None,
+        stderr: int | None = None,
+    ) -> AgentProcess:
+        """Launch an agent through the policy gate as nodus-agent."""
+        if not self.active:
+            raise RuntimeError("NodusRuntime is not active; fail-closed")
+        if isinstance(command, (str, bytes)):
+            raise TypeError("command must be a sequence of arguments")
+
+        argv = tuple(command)
+        if not argv or any(not isinstance(arg, str) or not arg for arg in argv):
+            raise ValueError("command must contain non-empty string arguments")
+
+        if self.agent_launcher is None:
+            self.agent_launcher = AgentLauncher(self.agent_user)
+
+        def launch_in_stage(stage_dir: Path, operation_id: str) -> AgentProcess:
+            os.chmod(stage_dir, 0o711)
+            workspace = stage_dir / f"agent-{operation_id}"
+            workspace.mkdir(mode=0o700)
+            os.chown(
+                workspace,
+                self.agent_launcher.account.pw_uid,
+                self.agent_launcher.account.pw_gid,
+            )
+            process = self.agent_launcher.launch(
+                argv, cwd=workspace, env=env,
+                stdin=stdin, stdout=stdout, stderr=stderr,
+            )
+            self.agent_processes.append(process)
+            return process
+
+        payload = {
+            **(event_payload or {}),
+            "event_type": "process",
+            "exe_path": argv[0],
+            "correlation_status": "correlated",
+        }
+        process = self.run_action(
+            action_type="agent_execution",
+            event_payload=payload,
+            stage_fn=launch_in_stage,
+        )
+
+        # Record the verified identity of the actual launched agent,
+        # rather than the identity of the NODUS runtime process.
+        gate_record = self.gate.records[-1]
+        account = self.agent_launcher.account
+
+        try:
+            self.forensic.emit(
+                self.forensic.build_record(
+                    event_type="agent_process_started",
+                    agent_id=self.agent_id,
+                    operation_id=gate_record.operation_id,
+                    correlation_status="correlated",
+                    correlation_reason="agent_launcher_verified",
+                    process_identity=process.process_identity,
+                    pid=process.pid,
+                    exe_path=argv[0],
+                    target="agent_execution",
+                    policy_decision=gate_record.evaluation.decision,
+                    rule_id=gate_record.evaluation.rule_id,
+                    os_outcome="started",
+                    policy_vs_os_mismatch=(
+                        gate_record.evaluation.policy_vs_os_mismatch
+                    ),
+                    session_active=self.active,
+                    uncertain=False,
+                    extra={
+                        "action_type": "agent_execution",
+                        "agent_uid": account.pw_uid,
+                        "agent_gid": account.pw_gid,
+                    },
+                )
+            )
+        except Exception:
+            # Do not leave an unrecorded agent running if forensic
+            # recording fails.
+            try:
+                process.terminate()
+            finally:
+                if process in self.agent_processes:
+                    self.agent_processes.remove(process)
+            raise
+
+        return process
+
     def record_uncorrelated_observation(
         self,
         *,
@@ -258,16 +358,35 @@ class NodusRuntime:
         )
 
     def stop_and_revert(self, reason: str = "run_stopped") -> None:
-        if not self.active and self.staging.scratch_dir is None:
+        if (
+            not self.active
+            and self.staging.scratch_dir is None
+            and not self.agent_processes
+        ):
             return
+
         self.active = False
+        termination_errors: list[str] = []
+        for agent in reversed(self.agent_processes):
+            try:
+                if agent.poll() is None:
+                    agent.terminate()
+            except Exception as exc:
+                termination_errors.append(
+                    f"pid={agent.pid}: {type(exc).__name__}: {exc}"
+                )
+
+        self.agent_processes.clear()
         self.staging.stop_and_revert()
         self.dmz.deactivate_and_revert(reason=reason)
         self.kernel.deactivate_and_revert(reason=reason)
         self.forensic.log_run_stop_and_revert(
             agent_id=self.agent_id,
             reason=reason,
-            details={"timestamp_mono": round(time.monotonic(), 4)},
+            details={
+                "timestamp_mono": round(time.monotonic(), 4),
+                "agent_termination_errors": termination_errors,
+            },
         )
         if self._prev_sigint is not None:
             signal.signal(signal.SIGINT, self._prev_sigint)
