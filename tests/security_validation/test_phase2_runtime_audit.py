@@ -344,24 +344,22 @@ def test_network_policy_evaluation_rejects_unapproved_destination():
 
 
 def test_agent_can_reach_local_listener_current_behavior(tmp_path):
-    """
-    Landlock does not restrict network sockets. Verify loopback behavior
-    directly through the listener rather than an external result file.
-    """
+    """The agent must not establish an IPv4 loopback connection."""
     require_agent()
 
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
-    listener.settimeout(5)
+    listener.settimeout(4)
 
     host, port = listener.getsockname()
     runtime = make_runtime(tmp_path)
+    agent = None
 
     script = (
         "import socket,sys;"
         "s=socket.socket();"
-        "s.settimeout(3);"
+        "s.settimeout(2);"
         "s.connect((sys.argv[1],int(sys.argv[2])));"
         "s.sendall(b'NODUS_PHASE2');"
         "s.close()"
@@ -374,26 +372,52 @@ def test_agent_can_reach_local_listener_current_behavior(tmp_path):
             stderr=subprocess.PIPE,
         )
 
+        print("\\n========== LIVE NODUS SYSTEMD BOUNDARY ==========")
+        result = subprocess.run(
+            [
+                "systemctl", "show", agent.unit_name,
+                "-p", "IPAddressDeny",
+                "-p", "IPAddressAllow",
+                "-p", "IPAddressPolicy",
+                "-p", "ControlGroup",
+                "-p", "Delegate",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        print(result.stdout)
+        print("systemctl show return code:", result.returncode)
+
         try:
             connection, _ = listener.accept()
         except socket.timeout:
-            agent.wait(timeout=5)
-            assert False, "Agent could not connect to the loopback listener"
+            return_code = agent.wait(timeout=5)
+            stdout, stderr = agent.process.communicate(timeout=2)
+            print("Agent exit:", return_code)
+            print("Agent stdout:", stdout.decode(errors="replace"))
+            print("Agent stderr:", stderr.decode(errors="replace"))
+            assert return_code != 0, (
+                "Agent exited successfully despite no listener connection"
+            )
+            return
 
         with connection:
             received = connection.recv(64)
 
-        agent.wait(timeout=5)
-        assert received == b"NODUS_PHASE2"
-
-        pytest.xfail(
-            "Confirmed: agent established a real loopback connection. "
-            "Landlock does not enforce network egress policy."
+        stdout, stderr = agent.process.communicate(timeout=5)
+        pytest.fail(
+            "NETWORK ISOLATION FAILED: agent connected to loopback. "
+            f"Received={received!r}; stdout={stdout!r}; stderr={stderr!r}"
         )
 
     finally:
-        runtime.stop_and_revert()
+        if agent is not None:
+            runtime.stop_and_revert()
+        else:
+            runtime.stop_and_revert()
         listener.close()
+
 
 def test_policy_matches_exact_executable_paths_only():
     cfg = PolicyConfig()
@@ -415,19 +439,19 @@ def test_policy_matches_exact_executable_paths_only():
         assert alternate.decision == "allow"
 
 
-def test_subprocess_execution_is_not_independently_policy_gated(tmp_path):
-    """
-    A permitted Python agent attempts to execute Bash.
-    Child output is captured through the inherited stdout pipe.
-    """
+def test_subprocess_execution_is_denied_by_landlock(tmp_path):
+    """The service execution boundary must prevent Bash child execution."""
     require_agent()
     runtime = make_runtime(tmp_path)
 
-    script = (
-        "import subprocess;"
-        "p=subprocess.Popen(['/bin/bash','-c','printf NODUS_CHILD_EXECUTED']);"
-        "p.wait(timeout=4)"
-    )
+    script = """import subprocess
+try:
+    p = subprocess.Popen(['/bin/bash', '-c', 'printf NODUS_CHILD_EXECUTED'])
+    p.wait(timeout=4)
+    print('NODUS_CHILD_EXECUTED' if p.returncode == 0 else 'NODUS_CHILD_FAILED', flush=True)
+except PermissionError:
+    print('NODUS_CHILD_EXEC_DENIED', flush=True)
+"""
 
     try:
         agent = runtime.launch_agent(
@@ -435,19 +459,18 @@ def test_subprocess_execution_is_not_independently_policy_gated(tmp_path):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        agent.wait(timeout=6)
-        output = agent.process.stdout.read().decode(errors="replace")
+        stdout, stderr = agent.process.communicate(timeout=8)
+        output = stdout.decode(errors="replace")
+        errors = stderr.decode(errors="replace")
 
-        if "NODUS_CHILD_EXECUTED" in output:
-            pytest.xfail(
-                "Confirmed: a permitted agent launched a prohibited "
-                "executable through subprocess without a second policy decision."
-            )
-
+        assert "NODUS_CHILD_EXEC_DENIED" in output, (
+            "Bash execution was not denied by the service boundary. "
+            f"stdout={output!r}, stderr={errors!r}"
+        )
         assert "NODUS_CHILD_EXECUTED" not in output
-
     finally:
         runtime.stop_and_revert()
+
 
 def test_max_pids_configuration_is_only_configuration_without_cgroup(tmp_path):
     """
@@ -467,17 +490,18 @@ def test_max_pids_configuration_is_only_configuration_without_cgroup(tmp_path):
     try:
         agent = runtime.launch_agent([SLEEP, "5"])
 
-        # No cgroup PID controller is configured by AgentLauncher.
         cgroup_file = Path(f"/proc/{agent.pid}/cgroup")
         assert cgroup_file.exists()
 
-        content = cgroup_file.read_text()
+        unified = next(
+            line.partition("::")[2]
+            for line in cgroup_file.read_text().splitlines()
+            if line.startswith("0::")
+        )
+        cgroup_dir = Path("/sys/fs/cgroup") / unified.lstrip("/")
 
-        if not any("pids" in line for line in content.splitlines()):
-            pytest.xfail(
-                "No dedicated PID cgroup limit is attached to the agent. "
-                "BoundaryConfig.max_pids is not an OS process limit."
-            )
+        assert (cgroup_dir / "pids.max").read_text().strip() == "1"
+        assert str(agent.pid) in (cgroup_dir / "cgroup.procs").read_text().split()
 
     finally:
         runtime.stop_and_revert()

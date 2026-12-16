@@ -3,12 +3,14 @@ from __future__ import annotations
 import os
 import sys
 import select
+import socket
 import pwd
 import shutil
 import signal
 import stat
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -29,34 +31,126 @@ def _read_status_fields(pid: int) -> dict[str, str]:
     return fields
 
 
-def _process_group_exists(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+def _cgroup_pids(control_group: str) -> list[int]:
+    """Read PIDs assigned to a verified cgroup path."""
+    root = Path("/sys/fs/cgroup").resolve(strict=True)
+    candidate = (root / control_group.lstrip("/")).resolve(strict=True)
+
+    if not candidate.is_relative_to(root):
+        raise PermissionError("Cgroup path escaped the cgroup mount")
+
+    members = candidate / "cgroup.procs"
+    return [
+        int(value)
+        for value in members.read_text(encoding="ascii").split()
+    ]
+
+
+def _stop_unit(
+    systemctl_path: str,
+    unit_name: str,
+    grace_seconds: float = 0.5,
+) -> None:
+    """Gracefully stop a transient service, then enforce cgroup cleanup."""
+    result = subprocess.run(
+        [
+            systemctl_path, "show", unit_name,
+            "-p", "ControlGroup",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    control_group = next(
+        (
+            line.partition("=")[2]
+            for line in result.stdout.splitlines()
+            if line.startswith("ControlGroup=")
+        ),
+        "",
+    )
+
+    subprocess.run(
+        [
+            systemctl_path, "kill", "--signal=SIGTERM",
+            "--kill-whom=all", unit_name,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    deadline = time.monotonic() + grace_seconds
+    members: list[int] = []
+
+    while control_group and time.monotonic() < deadline:
+        try:
+            members = _cgroup_pids(control_group)
+        except (FileNotFoundError, ProcessLookupError):
+            members = []
+
+        if not members:
+            break
+        time.sleep(0.05)
+
+    if control_group:
+        try:
+            members = _cgroup_pids(control_group)
+        except (FileNotFoundError, ProcessLookupError):
+            members = []
+
+    if members:
+        subprocess.run(
+            [
+                systemctl_path, "kill", "--signal=SIGKILL",
+                "--kill-whom=all", unit_name,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    subprocess.run(
+        [systemctl_path, "stop", unit_name],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+    if control_group:
+        try:
+            remaining = _cgroup_pids(control_group)
+        except (FileNotFoundError, ProcessLookupError):
+            remaining = []
+
+        if remaining:
+            raise RuntimeError(
+                f"Service cleanup failed; processes remain: {remaining}"
+            )
 
 
 @dataclass
 class AgentProcess:
-    """A launched agent and the process group created for its execution."""
+    """An agent managed inside a systemd service cgroup."""
 
     process: subprocess.Popen[bytes]
+    agent_pid: int
     process_identity: ProcessIdentity
     uid: int
     gid: int
     command: tuple[str, ...]
+    unit_name: str
+    control_group: str
+    systemctl_path: str
+    max_pids: int
 
     @property
     def pid(self) -> int:
-        return self.process.pid
-
-    @property
-    def process_group_id(self) -> int:
-        # start_new_session=True makes the child PID its session and group ID.
-        return self.process.pid
+        return self.agent_pid
 
     def poll(self) -> int | None:
         return self.process.poll()
@@ -65,35 +159,67 @@ class AgentProcess:
         return self.process.wait(timeout=timeout)
 
     def terminate(self, grace_seconds: float = 2.0) -> int:
-        """Terminate the agent's process group, escalating to SIGKILL.
-
-        Descendants that deliberately create a new session/process group are
-        outside this cleanup boundary; a cgroup is needed to contain those.
-        """
+        """Terminate every process in the agent's systemd cgroup."""
         if grace_seconds < 0:
             raise ValueError("grace_seconds must be non-negative")
 
-        pgid = self.process_group_id
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        subprocess.run(
+            [self.systemctl_path, "kill", "--signal=SIGTERM",
+             "--kill-whom=all", self.unit_name],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
 
         deadline = time.monotonic() + grace_seconds
         while time.monotonic() < deadline:
-            self.process.poll()  # Reap the group leader if it has exited.
-            if not _process_group_exists(pgid):
+            try:
+                members = _cgroup_pids(self.control_group)
+            except (FileNotFoundError, ProcessLookupError):
+                members = []
+
+            if not members:
                 break
             time.sleep(0.05)
 
-        if _process_group_exists(pgid):
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        try:
+            members = _cgroup_pids(self.control_group)
+        except (FileNotFoundError, ProcessLookupError):
+            members = []
+
+        if members:
+            subprocess.run(
+                [self.systemctl_path, "kill", "--signal=SIGKILL",
+                 "--kill-whom=all", self.unit_name],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+        stop_result = subprocess.run(
+            [self.systemctl_path, "stop", self.unit_name],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
 
         try:
-            return self.process.wait(timeout=max(grace_seconds, 0.1))
+            remaining = _cgroup_pids(self.control_group)
+        except (FileNotFoundError, ProcessLookupError):
+            remaining = []
+
+        if remaining:
+            raise RuntimeError(
+                "Agent service cleanup failed: processes remain in cgroup "
+                f"{self.control_group}: {remaining} "
+                f"(systemctl stop rc={stop_result.returncode})"
+            )
+
+        try:
+            return self.process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.process.kill()
             return self.process.wait()
@@ -118,6 +244,9 @@ class AgentLauncher:
         agent_user: str = "nodus-agent",
         *,
         setpriv_path: str | None = None,
+        max_pids: int = 64,
+        systemd_run_path: str | None = None,
+        systemctl_path: str | None = None,
     ) -> None:
         if not hasattr(os, "geteuid") or os.name != "posix":
             raise OSError("AgentLauncher requires a Linux/POSIX environment")
@@ -151,6 +280,37 @@ class AgentLauncher:
                 "setpriv must be a root-owned executable that is not group/world writable"
             )
         self.setpriv_path = str(setpriv_file)
+
+        if isinstance(max_pids, bool) or not isinstance(max_pids, int) or max_pids < 1:
+            raise ValueError("max_pids must be a positive integer")
+        self.max_pids = max_pids
+
+        def trusted_system_binary(candidate: str | None, name: str) -> str:
+            discovered = candidate or shutil.which(name)
+            if not discovered:
+                raise RuntimeError(f"{name} is required for cgroup containment")
+
+            binary = Path(discovered).resolve(strict=True)
+            info = binary.stat()
+            mode = stat.S_IMODE(info.st_mode)
+
+            if (
+                not binary.is_file()
+                or info.st_uid != 0
+                or mode & (stat.S_IWGRP | stat.S_IWOTH)
+                or not mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            ):
+                raise PermissionError(
+                    f"{name} must be root-owned and not group/world writable"
+                )
+            return str(binary)
+
+        self.systemd_run_path = trusted_system_binary(
+            systemd_run_path, "systemd-run"
+        )
+        self.systemctl_path = trusted_system_binary(
+            systemctl_path, "systemctl"
+        )
 
         probe = subprocess.run(
             [self.setpriv_path, "--help"],
@@ -257,8 +417,13 @@ class AgentLauncher:
             "/usr/local/lib/nodus/landlock_bootstrap.py"
         ).resolve(strict=True)
 
+        unit_name = f"nodus-agent-{uuid.uuid4().hex}.service"
+
         wrapped_argv = [
             self.setpriv_path,
+            f"--reuid={self.account.pw_uid}",
+            f"--regid={self.account.pw_gid}",
+            "--clear-groups",
             "--no-new-privs",
             "--",
             "/usr/bin/python3",
@@ -271,59 +436,171 @@ class AgentLauncher:
             *argv,
         ]
 
-        ready_read_fd, ready_write_fd = os.pipe()
-        child_env["NODUS_LANDLOCK_READY_FD"] = str(ready_write_fd)
+        service_argv = [
+            self.systemd_run_path,
+            "--service-type=exec",
+            "--pipe",
+            "--wait",
+            "--collect",
+            "--quiet",
+            f"--unit={unit_name.removesuffix('.service')}",
+            f"--property=TasksMax={self.max_pids}",
+            "--property=IPAddressDeny=any",
+            "--property=NoExecPaths=/usr/bin/bash /bin/bash",
+            "--property=KillMode=control-group",
+            "--property=TimeoutStopSec=2s",
+            "--",
+            *wrapped_argv,
+        ]
+
+        # A filesystem Unix socket replaces the inherited-FD handshake:
+        # transient services do not inherit arbitrary launcher descriptors.
+        ready_socket_path = working_directory / (
+            f".nodus-ready-{uuid.uuid4().hex}.sock"
+        )
+        ready_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ready_server.bind(str(ready_socket_path))
+        os.chown(
+            ready_socket_path,
+            self.account.pw_uid,
+            self.account.pw_gid,
+        )
+        os.chmod(ready_socket_path, 0o600)
+        ready_server.listen(1)
+        ready_server.settimeout(8.0)
+        child_env["NODUS_LANDLOCK_READY_SOCKET"] = str(ready_socket_path)
+
+        # systemd-run is a client of the system manager. Its Popen environment
+        # is not automatically inherited by the transient service.
+        service_argv.insert(
+            service_argv.index("--"),
+            f"--setenv=NODUS_LANDLOCK_READY_SOCKET={ready_socket_path}",
+        )
 
         try:
             process = subprocess.Popen(
-                wrapped_argv,
+                service_argv,
                 cwd=str(working_directory),
                 env=child_env,
                 stdin=stdin,
                 stdout=stdout,
                 stderr=stderr,
-                user=self.account.pw_uid,
-                group=self.account.pw_gid,
-                extra_groups=(),
                 umask=0o077,
                 start_new_session=True,
                 close_fds=True,
-                pass_fds=(ready_write_fd,),
             )
         except Exception:
-            os.close(ready_read_fd)
-            os.close(ready_write_fd)
+            ready_server.close()
+            ready_socket_path.unlink(missing_ok=True)
             raise
-        finally:
-            os.close(ready_write_fd)
 
         try:
-            readable, _, _ = select.select(
-                [ready_read_fd], [], [], 2.0
-            )
-            handshake = (
-                os.read(ready_read_fd, 128).decode(
-                    "ascii", errors="replace"
-                )
-                if readable else ""
-            )
-        finally:
-            os.close(ready_read_fd)
-
-        if not handshake.startswith("LANDLOCK_READY:"):
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                connection, _ = ready_server.accept()
+                with connection:
+                    received = bytearray()
+                    while len(received) < 128:
+                        chunk = connection.recv(128 - len(received))
+                        if not chunk:
+                            break
+                        received.extend(chunk)
+                        if b"\n" in received:
+                            break
+                    handshake = received.decode(
+                        "ascii", errors="replace"
+                    )
+            except socket.timeout:
+                handshake = ""
+        finally:
+            ready_server.close()
+            ready_socket_path.unlink(missing_ok=True)
 
-            process.wait()
-
+        if not handshake.startswith("LANDLOCK_READY:") or not handshake.endswith("\n"):
+            _stop_unit(self.systemctl_path, unit_name)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
             raise RuntimeError(
-                "Agent launch rejected: Landlock bootstrap did not "
-                "confirm successful enforcement"
+                "Agent launch rejected: service bootstrap did not confirm "
+                "successful Landlock enforcement"
             )
 
         try:
+            unit_result = subprocess.run(
+                [
+                    self.systemctl_path,
+                    "show",
+                    unit_name,
+                    "-p", "ControlGroup",
+                    "-p", "TasksMax",
+                    "-p", "MainPID",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+
+            unit_fields = {}
+            for line in unit_result.stdout.splitlines():
+                key, separator, value = line.partition("=")
+                if separator:
+                    unit_fields[key] = value
+
+            control_group = unit_fields.get("ControlGroup", "")
+            tasks_max = unit_fields.get("TasksMax", "")
+            agent_pid = int(unit_fields.get("MainPID", "0"))
+            if agent_pid <= 1:
+                raise RuntimeError("systemd did not report a valid agent MainPID")
+
+            if not control_group.startswith("/"):
+                raise RuntimeError("systemd did not provide a valid cgroup path")
+
+            if int(tasks_max) != self.max_pids:
+                raise RuntimeError(
+                    f"systemd TasksMax mismatch: expected {self.max_pids}, "
+                    f"received {tasks_max!r}"
+                )
+
+            cgroup_root = Path("/sys/fs/cgroup").resolve(strict=True)
+            cgroup_dir = (
+                cgroup_root / control_group.lstrip("/")
+            ).resolve(strict=True)
+
+            if not cgroup_dir.is_relative_to(cgroup_root):
+                raise PermissionError("Agent cgroup escaped cgroup v2 root")
+
+            kernel_limit = (cgroup_dir / "pids.max").read_text(
+                encoding="ascii"
+            ).strip()
+
+            if kernel_limit != str(self.max_pids):
+                raise RuntimeError(
+                    f"Kernel pids.max mismatch: expected {self.max_pids}, "
+                    f"received {kernel_limit!r}"
+                )
+
+            proc_cgroup = Path(f"/proc/{agent_pid}/cgroup").read_text(
+                encoding="utf-8"
+            )
+            unified_entry = next(
+                (
+                    line.partition("::")[2]
+                    for line in proc_cgroup.splitlines()
+                    if line.startswith("0::")
+                ),
+                None,
+            )
+
+            members = _cgroup_pids(control_group)
+
+            if unified_entry != control_group or agent_pid not in members:
+                raise RuntimeError(
+                    "Agent process is not a member of its verified cgroup"
+                )
+
             # Verify the real kernel state, not just the requested configuration.
             deadline = time.monotonic() + 1.0
             identity: ProcessIdentity | None = None
@@ -331,8 +608,8 @@ class AgentLauncher:
                 if process.poll() is not None:
                     break
                 try:
-                    fields = _read_status_fields(process.pid)
-                    proc_record = parse_proc_status(process.pid)
+                    fields = _read_status_fields(agent_pid)
+                    proc_record = parse_proc_status(agent_pid)
                 except (FileNotFoundError, ProcessLookupError, PermissionError):
                     fields = {}
                     proc_record = None
@@ -353,11 +630,12 @@ class AgentLauncher:
 
             if identity is None:
                 return_code = process.poll()
+                _stop_unit(self.systemctl_path, unit_name)
                 try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
                 raise RuntimeError(
                     "Agent failed launch verification: expected effective "
                     f"UID/GID {self.account.pw_uid}/{self.account.pw_gid} and "
@@ -366,16 +644,26 @@ class AgentLauncher:
 
             return AgentProcess(
                 process=process,
+                agent_pid=agent_pid,
                 process_identity=identity,
                 uid=self.account.pw_uid,
                 gid=self.account.pw_gid,
                 command=argv,
+                unit_name=unit_name,
+                control_group=control_group,
+                systemctl_path=self.systemctl_path,
+                max_pids=self.max_pids,
             )
         except Exception:
-            if process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
+            # The leader may have exited while descendants remain.
+            # Always clean up the complete transient service.
+            try:
+                _stop_unit(self.systemctl_path, unit_name)
+            finally:
+                if process.poll() is None:
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
             raise

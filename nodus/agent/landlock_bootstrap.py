@@ -7,6 +7,7 @@ import errno
 import os
 import platform
 import shutil
+import socket
 import stat
 import sys
 from pathlib import Path
@@ -219,16 +220,12 @@ def install_landlock(
     )
 
     try:
-        # System runtime paths: readable and executable, never writable.
+        # Runtime paths remain readable and executable.
+        # Dynamic child-execution policy requires a separate enforcement layer.
         read_access = READ_FILE | READ_DIR | EXECUTE
 
         paths = runtime_read_paths()
-
-        # Permit explicitly approved additional read paths.
         paths.extend(extra_read_paths)
-
-        # Permit the exact target executable, even if it is outside /usr.
-        paths.append(executable.resolve(strict=True))
 
         unique_paths = {
             str(path.resolve(strict=True)): path.resolve(strict=True)
@@ -242,6 +239,15 @@ def install_landlock(
                 read_access,
                 handled,
             )
+
+        # Only the executable explicitly approved by NODUS can execute.
+        approved_executable = executable.resolve(strict=True)
+        add_path_rule(
+            ruleset_fd,
+            approved_executable,
+            READ_FILE | EXECUTE,
+            handled,
+        )
 
         # Workspace: full ordinary filesystem access.
         # Device-node creation is intentionally excluded.
@@ -305,25 +311,18 @@ def main() -> None:
         extra_read_paths=extra_read_paths,
     )
 
-    # Confirm enforcement to the parent before executing the agent.
-    ready_fd_text = os.environ.pop(
-        "NODUS_LANDLOCK_READY_FD", None
+    # Confirm enforcement to the parent through the service readiness socket.
+    ready_socket_path = os.environ.pop(
+        "NODUS_LANDLOCK_READY_SOCKET", None
     )
+    if not ready_socket_path:
+        raise RuntimeError("Missing NODUS Landlock readiness socket")
 
-    if ready_fd_text is None:
-        raise RuntimeError(
-            "Missing NODUS Landlock verification pipe"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as ready_socket:
+        ready_socket.connect(ready_socket_path)
+        ready_socket.sendall(
+            f"LANDLOCK_READY:{result['landlock_abi']}\n".encode("ascii")
         )
-
-    ready_fd = int(ready_fd_text)
-
-    try:
-        os.write(
-            ready_fd,
-            f"LANDLOCK_READY:{result['landlock_abi']}\\n".encode("ascii"),
-        )
-    finally:
-        os.close(ready_fd)
 
     # Do not print to stdout: the agent may use it as a protocol channel.
     os.execvpe(command[0], command, os.environ)

@@ -76,7 +76,7 @@ def test_launcher_rejects_workspace_owned_by_another_account(tmp_path: Path):
         launcher.launch(["/usr/bin/sleep", "1"], cwd=tmp_path)
 
 
-def test_terminate_kills_same_process_group_descendants():
+def test_terminate_kills_cgroup_descendants():
     launcher, account = _launcher_or_skip()
     workspace = _agent_workspace(account)
     agent = None

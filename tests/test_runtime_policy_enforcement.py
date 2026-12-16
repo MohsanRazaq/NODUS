@@ -120,15 +120,9 @@ def test_allowed_agent_has_actual_process_identity_in_forensic_log(tmp_path):
 
 
 def test_runtime_shutdown_terminates_agent_and_descendant(tmp_path):
-    account = _require_agent_account()
+    import select
 
-    # Place the PID file directly under /tmp. The agent can create
-    # its own uniquely named file without traversing pytest's
-    # root-owned temporary directory hierarchy.
-    child_pid_file = (
-        Path("/tmp")
-        / f"nodus-child-{os.getpid()}-{time.monotonic_ns()}.pid"
-    )
+    _require_agent_account()
 
     live_workspace = tmp_path / "live"
     live_workspace.mkdir()
@@ -142,41 +136,34 @@ def test_runtime_shutdown_terminates_agent_and_descendant(tmp_path):
         "/usr/bin/python3",
         "-c",
         (
-            "import pathlib, subprocess, time, sys; "
+            "import subprocess, time; "
             "p = subprocess.Popen(['/usr/bin/sleep', '30']); "
-            "pathlib.Path(sys.argv[1]).write_text(str(p.pid)); "
+            "print(p.pid, flush=True); "
             "time.sleep(30)"
         ),
-        str(child_pid_file),
     ]
 
     agent = None
+    child_pid = None
 
     try:
         runtime.start()
-        agent = runtime.launch_agent(command)
+        agent = runtime.launch_agent(command, stdout=-1)
 
-        deadline = time.monotonic() + 5
+        ready, _, _ = select.select([agent.process.stdout], [], [], 5)
+        assert ready, "Agent did not report its child PID"
 
-        while not child_pid_file.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-
-        assert child_pid_file.exists(), "Agent did not create its child PID file"
-        child_pid = int(child_pid_file.read_text())
+        line = agent.process.stdout.readline()
+        assert line, "Agent closed stdout before reporting its child PID"
+        child_pid = int(line.strip())
 
         assert agent.poll() is None
         assert Path(f"/proc/{child_pid}").exists()
 
     finally:
         runtime.stop_and_revert()
-        child_pid_file.unlink(missing_ok=True)
 
     assert agent is not None
-
-    deadline = time.monotonic() + 3
-    while agent.poll() is None and time.monotonic() < deadline:
-        time.sleep(0.02)
-
     assert agent.poll() is not None
 
     # A terminated process can briefly remain as a zombie.

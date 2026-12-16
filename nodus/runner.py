@@ -202,7 +202,10 @@ class NodusRuntime:
             raise ValueError("command must contain non-empty string arguments")
 
         if self.agent_launcher is None:
-            self.agent_launcher = AgentLauncher(self.agent_user)
+            self.agent_launcher = AgentLauncher(
+                self.agent_user,
+                max_pids=self.boundary_config.max_pids,
+            )
 
         def launch_in_stage(stage_dir: Path, operation_id: str) -> AgentProcess:
             os.chmod(stage_dir, 0o711)
@@ -369,8 +372,9 @@ class NodusRuntime:
         termination_errors: list[str] = []
         for agent in reversed(self.agent_processes):
             try:
-                if agent.poll() is None:
-                    agent.terminate()
+                # The leader may have exited while detached descendants
+                # remain alive in its cgroup. Always stop the complete service cgroup.
+                agent.terminate()
             except Exception as exc:
                 termination_errors.append(
                     f"pid={agent.pid}: {type(exc).__name__}: {exc}"
