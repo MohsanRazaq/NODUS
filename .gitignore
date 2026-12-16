@@ -16,3 +16,5 @@ docs/project_prompt.txt
 build/
 *.egg-info/
 /nodus_phase3_installation.patch
+
+tests/security_validation/*.bak
