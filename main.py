@@ -3,17 +3,13 @@ from __future__ import annotations
 import argparse
 import json
 import signal
-import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from nodus.enforcement.boundary import BoundaryConfig
 from nodus.monitor.proc_reader import redact_cmdline
 from nodus.monitor.process_monitor import ProcessMonitor
-from nodus.policy.engine import PolicyConfig
-from nodus.runner import NodusRuntime
 
 try:
     from rich.console import Console
@@ -69,77 +65,45 @@ def _append_jsonl(out_file: Path, records: list[dict[str, Any]]) -> None:
             fh.write(json.dumps(rec) + "\n")
 
 
-def run_monitor(interval: int = 5) -> None:
-    monitor = ProcessMonitor()
-    changes = monitor.run_once(interval=interval)
-
+def _render_snapshot_diff(changes: dict[str, list[dict[str, Any]]], interval: int) -> None:
     if console is not None and Table is not None:
-        table = Table(title=f"NODUS Process Snapshot Diff (interval={interval}s)")
+        table = Table(title=f"NODUS Live Process Snapshot Diff (interval={interval}s)")
         table.add_column("Event", style="bold cyan")
         table.add_column("Count", justify="right", style="bold green")
         for event, processes in changes.items():
             table.add_row(str(event), str(len(processes)))
         console.print(table)
     else:
+        print(f"--- NODUS Live Snapshot Diff (interval={interval}s) ---")
         for event, processes in changes.items():
             print(f"{event}: {len(processes)}")
 
 
-def run_runtime_demo(workspace: Path | None = None, jsonl_path: Path | None = None) -> None:
-    with tempfile.TemporaryDirectory(prefix="nodus_main_run_") as tmp:
-        root = Path(tmp)
-        ws = workspace or (root / "workspace")
-        prot = root / "protected"
-        canary = root / "canaries"
-        log_file = jsonl_path or (root / "nodus_run.jsonl")
+def run_monitor(
+    *,
+    interval: int = 5,
+    jsonl_path: Path | None = None,
+    continuous: bool = False,
+) -> None:
+    monitor = ProcessMonitor(output_file=jsonl_path) if jsonl_path else ProcessMonitor()
+    stop_requested = False
 
-        ws.mkdir(parents=True, exist_ok=True)
-        prot.mkdir(parents=True, exist_ok=True)
-        canary.mkdir(parents=True, exist_ok=True)
-        (prot / "secret.key").write_text("do_not_expose", encoding="utf-8")
+    def _handle_stop(signum: int, frame: Any) -> None:
+        nonlocal stop_requested
+        stop_requested = True
 
-        policy = PolicyConfig(allowed_outbound_destinations=(("93.184.216.34", 443),))
-        boundary = BoundaryConfig(
-            workspace_dir=str(ws),
-            protected_paths=(str(prot),),
-            canary_paths=(str(canary),),
-            allowed_outbound_hosts=("93.184.216.34",),
-            allowed_outbound_ports=(443,),
-        )
+    signal.signal(signal.SIGINT, _handle_stop)
+    signal.signal(signal.SIGTERM, _handle_stop)
 
-        with NodusRuntime(
-            agent_id="nodus-main-agent",
-            live_workspace=ws,
-            jsonl_path=log_file,
-            policy_config=policy,
-            boundary_config=boundary,
-        ) as rt:
-            rt.run_action(
-                action_type="write_file",
-                event_payload={
-                    "event_type": "filesystem",
-                    "zone": "workspace",
-                    "resolved_path": str(ws / "summary.txt"),
-                    "outcome": "allowed",
-                    "correlation_status": "correlated",
-                },
-                stage_fn=lambda scratch, op_id: (scratch / "summary.txt").write_text(
-                    f"op={op_id}\n", encoding="utf-8"
-                ),
-                promote_rel_paths=["summary.txt"],
-            )
-
-        if console is not None and Panel is not None:
-            console.print(
-                Panel.fit(
-                    f"[bold green]Runtime finished & reverted[/bold green]\n"
-                    f"[cyan]Workspace:[/cyan] {ws}\n"
-                    f"[cyan]JSONL Log:[/cyan] {log_file}",
-                    title="NODUS Runtime Session",
-                )
-            )
-        else:
-            print(f"Runtime finished & reverted. JSONL log: {log_file}")
+    try:
+        while True:
+            changes = monitor.run_once(interval=interval)
+            _render_snapshot_diff(changes, interval=interval)
+            if not continuous or stop_requested:
+                break
+    finally:
+        if continuous:
+            _print_msg("\n[bold]Stopped live snapshot monitoring.[/bold]", "\nStopped live snapshot monitoring.")
 
 
 def _collect_lineage_tree(
@@ -273,7 +237,7 @@ def watch_born_processes(
     effective_ignore = tuple(
         dict.fromkeys((*ignore_exe, *(DEFAULT_NOISE_EXES if quiet_noise else ())))
     )
-    monitor = ProcessMonitor(output_file=(out_file))
+    monitor = ProcessMonitor(output_file=out_file)
     seen_identities: set[tuple[int, int]] = set()
     stop_requested = False
 
@@ -327,7 +291,9 @@ def watch_born_processes(
         header_lines.append("[bold yellow]Mode:[/bold yellow] Flagged events only")
 
     if console is not None and Panel is not None:
-        console.print(Panel("\n".join(header_lines), title="NODUS Born-Process Watcher (Ctrl+C to stop)"))
+        console.print(
+            Panel("\n".join(header_lines), title="NODUS Real-Time Process Watcher (Ctrl+C to stop)")
+        )
     else:
         for line in header_lines:
             print(line)
@@ -405,14 +371,35 @@ def watch_born_processes(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="NODUS entry point")
-    parser.add_argument("--runtime", action="store_true", help="Run NodusRuntime end-to-end")
-    parser.add_argument("--watch", action="store_true", help="Continuously watch newly born processes")
-    parser.add_argument("--interval", type=int, default=5, help="ProcessMonitor poll interval")
-    parser.add_argument("--poll", type=float, default=0.5, help="Birth watch poll interval in seconds")
-    parser.add_argument("--workspace", type=Path, default=None, help="Optional workspace path")
-    parser.add_argument("--jsonl", type=Path, default=None, help="Optional JSONL output path")
-
+    parser = argparse.ArgumentParser(description="NODUS real-time Linux process monitor")
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="Continuously watch newly born processes in real time",
+    )
+    parser.add_argument(
+        "--continuous",
+        action="store_true",
+        help="Continuously run snapshot diff cycles until interrupted",
+    )
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=5,
+        help="ProcessMonitor snapshot comparison interval in seconds",
+    )
+    parser.add_argument(
+        "--poll",
+        type=float,
+        default=0.5,
+        help="Birth watch poll interval in seconds",
+    )
+    parser.add_argument(
+        "--jsonl",
+        type=Path,
+        default=None,
+        help="Optional JSONL output path",
+    )
     parser.add_argument(
         "--match-exe",
         action="append",
@@ -462,9 +449,7 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    if args.runtime:
-        run_runtime_demo(workspace=args.workspace, jsonl_path=args.jsonl)
-    elif args.watch:
+    if args.watch:
         watch_born_processes(
             poll_interval=args.poll,
             jsonl_path=args.jsonl,
@@ -478,7 +463,11 @@ def main() -> None:
             max_events=args.max_events,
         )
     else:
-        run_monitor(interval=args.interval)
+        run_monitor(
+            interval=args.interval,
+            jsonl_path=args.jsonl,
+            continuous=args.continuous,
+        )
 
 
 if __name__ == "__main__":
