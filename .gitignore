@@ -11,3 +11,8 @@ test.py
 road.md
 docs/project_mvp.txt
 docs/project_prompt.txt
+
+# Python packaging artifacts and temporary patch files
+build/
+*.egg-info/
+/nodus_phase3_installation.patch
