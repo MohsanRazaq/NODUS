@@ -28,7 +28,7 @@ class StagingSession:
 
     def start(self) -> Path:
         self.live_workspace.mkdir(parents=True, exist_ok=True)
-        self.scratch_dir = Path(tempfile.mkdtemp(prefix="nodus_cow_stage_"))
+        self.scratch_dir = Path(tempfile.mkdtemp(prefix="nodus_cow_stage_", dir="/tmp"))
         self.events.append({
             "event_type": "staging_session",
             "action": "start",

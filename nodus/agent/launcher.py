@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import sys
+import select
 import pwd
 import shutil
 import signal
@@ -224,26 +226,102 @@ class AgentLauncher:
             }
         )
 
+        # Resolve the exact executable before applying Landlock.
+        if os.sep in argv[0]:
+            executable_candidate = Path(argv[0])
+            if not executable_candidate.is_absolute():
+                executable_candidate = working_directory / executable_candidate
+            executable_path = executable_candidate.resolve(strict=True)
+        else:
+            resolved_executable = shutil.which(
+                argv[0],
+                path=child_env.get("PATH", "/usr/bin:/bin"),
+            )
+            if resolved_executable is None:
+                raise FileNotFoundError(
+                    f"Agent executable not found: {argv[0]}"
+                )
+            executable_path = Path(resolved_executable).resolve(strict=True)
+
+        if not executable_path.is_file():
+            raise PermissionError(
+                f"Agent executable is not a regular file: {executable_path}"
+            )
+
+        if not os.access(executable_path, os.X_OK):
+            raise PermissionError(
+                f"Agent executable is not executable: {executable_path}"
+            )
+
+        bootstrap_path = Path(
+            "/usr/local/lib/nodus/landlock_bootstrap.py"
+        ).resolve(strict=True)
+
         wrapped_argv = [
             self.setpriv_path,
             "--no-new-privs",
             "--",
+            "/usr/bin/python3",
+            str(bootstrap_path),
+            "--workspace",
+            str(working_directory),
+            "--exec-path",
+            str(executable_path),
+            "--",
             *argv,
         ]
-        process = subprocess.Popen(
-            wrapped_argv,
-            cwd=str(working_directory),
-            env=child_env,
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-            user=self.account.pw_uid,
-            group=self.account.pw_gid,
-            extra_groups=(),
-            umask=0o077,
-            start_new_session=True,
-            close_fds=True,
-        )
+
+        ready_read_fd, ready_write_fd = os.pipe()
+        child_env["NODUS_LANDLOCK_READY_FD"] = str(ready_write_fd)
+
+        try:
+            process = subprocess.Popen(
+                wrapped_argv,
+                cwd=str(working_directory),
+                env=child_env,
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                user=self.account.pw_uid,
+                group=self.account.pw_gid,
+                extra_groups=(),
+                umask=0o077,
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=(ready_write_fd,),
+            )
+        except Exception:
+            os.close(ready_read_fd)
+            os.close(ready_write_fd)
+            raise
+        finally:
+            os.close(ready_write_fd)
+
+        try:
+            readable, _, _ = select.select(
+                [ready_read_fd], [], [], 2.0
+            )
+            handshake = (
+                os.read(ready_read_fd, 128).decode(
+                    "ascii", errors="replace"
+                )
+                if readable else ""
+            )
+        finally:
+            os.close(ready_read_fd)
+
+        if not handshake.startswith("LANDLOCK_READY:"):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+            process.wait()
+
+            raise RuntimeError(
+                "Agent launch rejected: Landlock bootstrap did not "
+                "confirm successful enforcement"
+            )
 
         try:
             # Verify the real kernel state, not just the requested configuration.
