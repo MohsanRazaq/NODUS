@@ -1,205 +1,235 @@
 # NODUS
 
-**Linux Runtime Security Monitoring for Autonomous AI Agents**
+**Linux Runtime Security Monitoring, Correlation & Enforcement for Autonomous AI Agents**
 
-NODUS is a Linux-based runtime security project focused on monitoring the process activity of autonomous AI agents. Its goal is to establish process-level visibility, correlate process activity with agent execution, and eventually identify suspicious behavior originating from agent workloads.
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux%20(%2Fproc)-lightgrey.svg)](https://www.kernel.org/)
+[![Tests: 26 Passing](https://img.shields.io/badge/tests-26%20passed-brightgreen.svg)](#automated-verification--os-boundary-checks)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-The project is currently under active development.
+Autonomous AI agents execute shell commands, spawn subprocesses, access files, and make outbound network requests. When an agent is prompt-injected or misbehaves, standard application logs cannot reliably link spawned OS processes back to the tool call that triggered them—or block out-of-bounds actions at the operating-system layer.
 
-## Project Goals
+**NODUS** solves this by pairing Linux `/proc` lineage telemetry, operation-level causal correlation, deterministic policy evaluation, disposable Copy-on-Write (COW) staging, and Linux OS boundary enforcement into a single lightweight runtime.
 
-- Monitor Linux processes and their lifecycle.
-- Track process creation, termination, PID reuse, and binary replacements (`execve()`).
-- Reconstruct process trees and parent-child relationships.
-- Attribute descendant processes to monitored AI agents.
-- Detect descendants that survive after losing their relationship with an agent.
-- Establish a foundation for future runtime behavior analysis and security enforcement.
+---
 
-## Current Implementation
+## Visual Proof & Live Captures
 
-### Process Monitoring
+> **Setup note:** Place your captured PNG screenshots inside `docs/screenshots/` using the filenames below so they render automatically on GitHub.
 
-NODUS collects process metadata and execution details through Linux `/proc`, including:
+### 1. End-to-End Runtime Session & Automatic Revert (`main.py --runtime`)
+![NODUS Runtime Session](docs/screenshots/runtime_demo.png)
+*Shows `NodusRuntime` staging a workspace action, correlating it to an active `operation_id`, writing redacted forensic JSONL events, and automatically reverting the session state on exit.*
 
-- PID and PPID
-- Process name and state
-- User IDs
-- Process start time
-- CPU time counters
-- Virtual memory and resident memory information
-- Process identity using `(PID, starttime_ticks)`
-- Executable path (`/proc/<pid>/exe`) and command-line arguments (`/proc/<pid>/cmdline`)
+### 2. Real-Time Process Birth Watcher (`main.py --watch`)
+![NODUS Born Process Watcher](docs/screenshots/born_watcher.png)
+*Shows `rich`-formatted real-time detection of newly born `(PID, starttime_ticks)` process identities, parent lineage (`PPID`), executable paths, and `[FLAGGED]` heuristic alerts.*
 
-### Process Identity and Lifecycle Detection
+### 3. Automated Test & Edge-Case Verification (`scripts/run_nodus_checks.sh`)
+![NODUS Verification Suite](docs/screenshots/checks_passed.png)
+*Shows all 26 `pytest` unit/integration tests passing alongside the 5-step end-to-end edge-case and `policy_vs_os_mismatch` verification.*
 
-Linux can reuse PIDs after processes terminate, and a persistent process can replace its binary via `execve()`. NODUS therefore identifies processes using both PID and start time, and compares `exe_path` across snapshots for persistent processes.
+---
 
-The snapshot comparator currently classifies:
+## System Architecture
 
-- New processes
-- Exited processes
-- Persistent processes (including `exec_changed`, `prev_exe_path`, and `exec_uncertain` flags when execution state cannot be confirmed)
-- PID reuse
-- Uncertain observations
+```mermaid
+flowchart LR
+    Agent["Autonomous Agent / Tool Call"] --> Tracker["OperationTracker<br/>(operation_id & window)"]
+    Agent --> Gate["ExecutionGate & Policy Engine<br/>(allow / deny / alert)"]
 
-### Process Tree Analysis
+    Gate -->|Allowed| Staging["COW Scratch Staging<br/>(promote clean paths)"]
+    Gate -->|Denied| Discard["Discard Scratch & Block"]
 
-NODUS reconstructs parent-child relationships and supports:
+    Staging --> OS["Linux OS Boundary<br/>(unprivileged user, permissions, egress)"]
+    OS --> Proc["/proc & Socket Telemetry<br/>(PID, starttime_ticks, exe, cmdline)"]
 
-- Process tree construction
-- Ancestor-chain discovery
-- Descendant discovery using breadth-first search
+    Tracker --> Correlator["OperationCorrelator<br/>(lineage + time window)"]
+    Proc --> Correlator
+    OS --> Correlator
 
-### Agent Process Attribution
+    Correlator --> Log["Forensic JSONL Writer<br/>(redacted, mismatch & uncertainty flags)"]
+    Gate -.->|Session Stop / Exit| Revert["Auto-Revert Session State"]
+```
 
-NODUS compares process descendants across snapshots to identify:
+---
 
-- Newly observed descendants
-- Persistent descendants
-- Exited descendants
-- Detached descendants
-- Agent startup, termination, and replacement
+## Core Engineering Guarantees
 
-Detached descendants are particularly important: a child process can survive after its parent terminates and become reparented to another process.
+| Guarantee | How NODUS Enforces It |
+| :--- | :--- |
+| **Agent is Untrusted** | Agent instrumentation provides operation context (`operation_id`), never the security boundary itself. |
+| **Observation $\neq$ Enforcement** | Protected files (`0700`/`0600`), unprivileged user separation (`nodus-agent`), and egress rules remain enforced by Linux even if NODUS stops. |
+| **PID Reuse & `execve()` Resilience** | Processes are tracked by `(PID, starttime_ticks)` rather than raw PIDs, catching binary replacements (`exec_changed`) and reparented/detached descendants. |
+| **Honest Attribution & Uncertainty** | Activity outside an active operation window or lineage stays `uncorrelated` (`operation_id=None`) with explicit `uncertainty_flag` markers rather than guessed attribution. |
+| **Policy vs. OS Mismatch Detection** | Separates deterministic policy intent (`allow`/`deny`) from observed OS outcomes (`policy_vs_os_mismatch=True` when they diverge). |
+| **Zero-Leak Secret Redaction** | Masks sensitive CLI flags (`--password`, `--token`, `--api-key`, `Bearer`) before writing JSONL records and avoids dumping raw file contents. |
 
-### Snapshot Reliability and Secret Redaction
+---
 
-Reading `/proc` is not an atomic operation. Processes can terminate, replace binaries, or become inaccessible during collection.
+## Threat Model & Scope
 
-NODUS therefore tracks:
+### In Scope
+- Unauthorized reads/writes or symlink/traversal escapes targeting protected or canary files outside the agent workspace.
+- Outbound network connections to non-allowlisted destinations.
+- Unexpected child process creation, `execve()` binary replacement, or detached/reparented descendant processes.
+- Divergences between deterministic policy decisions and observed OS outcomes (`policy_vs_os_mismatch`).
 
-- Successfully collected process records
-- Unreadable PIDs and execution-read errors (`exec` and `cmdline`)
-- Whether `/proc` enumeration completed
-- Uncertain lifecycle and execution observations
+### Out of Scope (Current Baseline)
+- Compromised Linux kernel rootkits, ring-0 exploits, or physical/hardware side-channel attacks.
+- Relying on the agent process itself to enforce permissions or report honest telemetry.
 
-In addition, NODUS redacts sensitive command-line flags, credentials, and bearer tokens before writing event logs to disk.
+---
 
-### CPU Telemetry
+## Forensic JSONL Event Schema
 
-NODUS calculates CPU utilization from process CPU-time counter differences between snapshots, using monotonic elapsed time.
+NODUS writes structured, append-only JSONL records (no SQLite dependency) so every event can be audited or streamed cleanly:
+
+| Field | Type / Format | Meaning |
+| :--- | :--- | :--- |
+| `timestamp` | `YYYY-MM-DD HH:MM:SS` | Local event capture timestamp. |
+| `event_type` | `string` | Category (`run_lifecycle`, `filesystem`, `network`, `process`, `enforcement_deny`, `telemetry_anomaly`). |
+| `agent_id` | `string` | Identifier of the monitored agent or runtime session. |
+| `operation_id` | `string \| null` | Correlated tool/operation ID, or `null` when uncorrelated. |
+| `correlation_status` | `string` | `correlated` or `uncorrelated` (paired with `correlation_reason`). |
+| `process_identity` | `[pid, starttime_ticks]` | Unique process identity pair that prevents PID-reuse collisions. |
+| `policy_decision` | `string \| null` | Deterministic rule outcome (`allow`, `deny`, `alert`) plus `rule_id`. |
+| `os_outcome` | `string` | Observed operating-system outcome (`allowed`, `denied`, `active`, `reverted`). |
+| `policy_vs_os_mismatch` | `boolean` | `true` when policy intent disagrees with the observed OS outcome. |
+| `uncertainty_flag` | `boolean` | `true` for incomplete `/proc` reads, race windows, or lifecycle markers. |
+
+---
 
 ## Project Structure
 
 ```text
 NODUS/
+├── docs/
+│   └── screenshots/                     # PNG captures for README & committee review
 ├── nodus/
 │   ├── __init__.py
-│   └── monitor/
-│       ├── __init__.py
-│       ├── proc_reader.py
-│       ├── process_tree.py
-│       ├── snapshot_comparator.py
-│       ├── agent_comparator.py
-│       └── process_monitor.py
+│   ├── runner.py                        # NodusRuntime end-to-end session orchestrator
+│   ├── agent/
+│   │   ├── tracker.py                   # OperationTracker (operation_id & timing windows)
+│   │   └── correlator.py                # OperationCorrelator (lineage & window attribution)
+│   ├── enforcement/
+│   │   ├── boundary.py                  # Workspace, protected, canary & egress checks
+│   │   ├── dmz.py                       # Active-only DMZ zone state & auto-revert
+│   │   ├── gate.py                      # Fail-closed pre-action execution gate
+│   │   ├── kernel_confinement.py        # Landlock/no_new_privs capability & confinement hook
+│   │   └── staging.py                   # Disposable COW scratch staging & promotion
+│   ├── monitor/
+│   │   ├── agent_comparator.py          # Agent descendant & detached/reparented tracking
+│   │   ├── proc_reader.py               # /proc reader, (PID, starttime_ticks), CLI redaction
+│   │   ├── process_monitor.py           # Continuous monitor & execution history
+│   │   ├── process_tree.py              # Parent/child & BFS descendant reconstruction
+│   │   └── snapshot_comparator.py       # Lifecycle diff & execve() replacement detection
+│   ├── policy/
+│   │   └── engine.py                    # Deterministic rules & policy-vs-OS mismatch checks
+│   └── telemetry/
+│       ├── forensic_log.py              # Direct JSONL + in-memory forensic event writer
+│       ├── fs_telemetry.py              # Path normalization & symlink escape classification
+│       └── net_telemetry.py             # Outbound socket inode & destination telemetry
+├── scripts/
+│   ├── nodus.service                    # Hardened systemd unit template
+│   ├── run_nodus_checks.sh              # One-command pytest + E2E edge-case verification
+│   ├── setup_phase4_boundary.sh         # Provisions unprivileged nodus-agent & locked paths
+│   └── verify_phase4_enforcement.sh     # Verifies OS-level denials & monitor-stop resilience
 ├── tests/
-│   ├── __init__.py
+│   ├── manual_e2e_edge_cases.py         # Full E2E edge-case & mismatch verification script
 │   ├── test_agent_comparator.py
 │   ├── test_agent_monitor_integration.py
-│   └── manual_reparenting_test.py
-├── main.py
-├── test.py
-├── testing.jsonl
+│   ├── test_correlation.py
+│   ├── test_phase3_telemetry.py
+│   ├── test_phase4_boundary.py
+│   └── test_phase5_policy.py
+├── main.py                              # Unified CLI (Monitor, Runtime & Born-Process Watcher)
 ├── pyproject.toml
 ├── requirements.txt
+├── road.md
 ├── README.md
 └── LICENSE
 ```
 
-## Requirements
+---
 
-- Linux
-- Python 3
-- Access to Linux `/proc`
-- Python virtual environment recommended
+## Quickstart & CLI Modes
 
-## Getting Started
-
-Clone the repository:
+### 1. Installation
 
 ```bash
 git clone [https://github.com/MohsanRazaq/NODUS.git](https://github.com/MohsanRazaq/NODUS.git)
 cd NODUS
-```
-
-Create and activate a virtual environment:
-
-```bash
 python -m venv .venv
 source .venv/bin/activate
-```
-
-Install project dependencies if required:
-
-```bash
 pip install -r requirements.txt
+pip install rich   # Optional: color-coded tables, panels & live birth stream
 ```
 
-Run NODUS:
+### 2. Unified CLI (`main.py`)
+
+- **End-to-End Runtime Mode** (staging, policy evaluation, JSONL forensic logging, and auto-revert):
+  ```bash
+  PYTHONPATH=. python3 main.py --runtime --jsonl /tmp/nodus_persistent.jsonl
+  ```
+- **Live Born-Process Watcher** (tracks new `(PID, starttime_ticks)` identities with noise/lineage/suspicious-pattern filters):
+  ```bash
+  PYTHONPATH=. python3 main.py --watch --quiet-noise --jsonl /tmp/nodus_born_processes.jsonl
+  ```
+  *Supported filters:* `--match-exe`, `--match-cmd`, `--ignore-exe`, `--ppid`, `--tree-root-pid`, `--flagged-only`, `--max-events`.
+- **Snapshot Diff Mode** (single `ProcessMonitor` comparison interval):
+  ```bash
+  PYTHONPATH=. python3 main.py --interval 5
+  ```
+
+---
+
+## Automated Verification & OS Boundary Checks
+
+### 1. Automated Test & Edge-Case Suite
+
+Run all unit/integration tests (`26` passing), the 5-step end-to-end edge-case script, and JSONL record audit:
 
 ```bash
-python main.py
+bash scripts/run_nodus_checks.sh
 ```
 
-The monitor collects two process snapshots, compares them, calculates CPU utilization, redacts sensitive command-line arguments, and records events in `testing.jsonl`.
-
-## Testing
-
-Run the unit and integration tests:
+Or run `pytest` directly:
 
 ```bash
-python -m pytest
+python -m pytest -v
 ```
 
-*(Or `python -m unittest discover -s tests -v`.)*
+### 2. Real Linux OS Boundary Testing (Use an Isolated VM or Container)
 
-Run the manual Linux process-reparenting experiment:
+Because `setup_phase4_boundary.sh` and `verify_phase4_enforcement.sh` create system users, lock `/var/lib/nodus` paths, and interact with `systemd`, run them inside a dedicated Linux VM or container rather than an active workstation:
 
 ```bash
-python -m tests.manual_reparenting_test
+sudo bash scripts/setup_phase4_boundary.sh
+sudo bash scripts/verify_phase4_enforcement.sh
 ```
 
-Compile-check the project:
+`scripts/nodus.service` provides a hardened `systemd` unit template (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `CapabilityBoundingSet=`, `Restart=always`) to isolate the monitor from the agent user.
 
-```bash
-python -m compileall nodus tests
-```
+---
 
 ## Development Roadmap
 
-The project is being developed incrementally.
+- [x] Linux `/proc` process collection & `(PID, starttime_ticks)` identity tracking
+- [x] Executable path (`exe_path`), `cmdline` telemetry & pre-logging secret redaction
+- [x] Persistent `execve()` change detection & snapshot uncertainty tracking
+- [x] Process tree reconstruction, BFS descendant discovery & detached/reparented detection
+- [x] CPU utilization telemetry & execution history retention
+- [x] Agent operation instrumentation (`OperationTracker`) & causal correlation (`OperationCorrelator`)
+- [x] Filesystem zone classification, symlink escape checks & network socket telemetry
+- [x] Deterministic policy engine & policy-vs-OS mismatch detection
+- [x] Disposable COW scratch staging, boundary gating & `NodusRuntime` auto-revert
+- [x] Unified `main.py` CLI (`--runtime`, `--watch`, snapshot monitor) with `rich` terminal output
+- [ ] Full real-host OS boundary & `systemd` validation in an isolated Linux environment
+- [ ] Longer-term extensions (eBPF kernel telemetry, multi-agent adapters & deeper behavioral analysis)
 
-- [x] Linux `/proc` process collection
-- [x] Process identity and PID reuse detection
-- [x] Executable path (`exe_path`) and command-line (`cmdline`) telemetry
-- [x] Persistent `execve()` change and uncertainty detection
-- [x] Pre-logging command-line secret redaction
-- [x] Process tree construction
-- [x] Ancestor and descendant discovery
-- [x] Snapshot comparison
-- [x] CPU utilization telemetry
-- [x] Agent descendant attribution
-- [x] Detached descendant detection
-- [x] Snapshot uncertainty tracking
-- [ ] Child-process behavior and execution history tracking
-- [ ] Agent instrumentation and correlation
-- [ ] Suspicious behavior identification
-- [ ] Runtime security policy engine
-- [ ] Security enforcement mechanisms
-
-## Design Direction
-
-NODUS is intended to evolve from process-level monitoring into an agent-aware runtime security system.
-
-The central design principle is to understand the relationship between an autonomous agent and the processes it creates, then use that context to identify potentially suspicious runtime behavior.
-
-## Project Status
-
-**Active development — MVP foundations in progress.**
-
-NODUS is not yet a production-ready security enforcement system. Detection, policy evaluation, and enforcement capabilities remain under development.
+---
 
 ## License
 
-See [LICENSE](LICENSE).
-````[cite: 1, 2]
+See [LICENSE](LICENSE)
