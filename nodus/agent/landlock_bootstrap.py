@@ -61,16 +61,6 @@ libc = ctypes.CDLL("libc.so.6", use_errno=True)
 
 
 def syscall(number: int, *args: object) -> int:
-    labels = {
-        SYS_LANDLOCK_CREATE_RULESET: "CREATE_RULESET",
-        SYS_LANDLOCK_ADD_RULE: "ADD_RULE",
-        SYS_LANDLOCK_RESTRICT_SELF: "RESTRICT_SELF",
-    }
-    print(
-        f"LANDLOCK_SYSCALL: {labels.get(number, number)}",
-        file=sys.stderr,
-        flush=True,
-    )
     result = libc.syscall(number, *args)
     if result < 0:
         error = ctypes.get_errno()
@@ -124,14 +114,6 @@ def add_path_rule(
 
         if not resolved.is_dir():
             effective_access &= ~READ_DIR
-
-        print(
-            f"LANDLOCK_RULE_PATH: {resolved} "
-            f"directory={resolved.is_dir()} "
-            f"access=0x{effective_access:x}",
-            file=sys.stderr,
-            flush=True,
-        )
 
         attr = PathBeneathAttr(
             allowed_access=effective_access,
@@ -261,7 +243,6 @@ def install_landlock(
         )
 
         # Landlock requires no_new_privs or suitable privilege.
-        # The launcher already applies no_new_privs; verify it here.
         with open("/proc/self/status", encoding="utf-8") as status_file:
             status = status_file.read()
 
@@ -305,6 +286,29 @@ def main() -> None:
     workspace = Path(args.workspace).resolve(strict=True)
     extra_read_paths = [Path(item) for item in args.read]
 
+    pid = os.getpid()
+
+    stat_data = Path("/proc/self/stat").read_text(encoding="ascii")
+    closing_bracket = stat_data.rfind(")")
+    starttime = int(stat_data[closing_bracket + 2:].split()[19])
+
+    status = Path("/proc/self/status").read_text(encoding="ascii")
+    status_fields = {
+        line.partition(":")[0]: line.partition(":")[2].strip()
+        for line in status.splitlines()
+        if ":" in line
+    }
+
+    uid_fields = status_fields.get("Uid", "").split()
+    gid_fields = status_fields.get("Gid", "").split()
+
+    if (
+        len(uid_fields) < 2
+        or len(gid_fields) < 2
+        or status_fields.get("NoNewPrivs") != "1"
+    ):
+        raise RuntimeError("Bootstrap process security identity is invalid")
+
     result = install_landlock(
         workspace=workspace,
         executable=executable,
@@ -318,13 +322,19 @@ def main() -> None:
     if not ready_socket_path:
         raise RuntimeError("Missing NODUS Landlock readiness socket")
 
+    handshake = (
+        f"LANDLOCK_READY:{result['landlock_abi']}:{pid}:{starttime}:"
+        f"{int(uid_fields[1])}:{int(gid_fields[1])}:1\n"
+    )
+
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as ready_socket:
         ready_socket.connect(ready_socket_path)
-        ready_socket.sendall(
-            f"LANDLOCK_READY:{result['landlock_abi']}\n".encode("ascii")
-        )
+        ready_socket.sendall(handshake.encode("ascii"))
 
-    # Do not print to stdout: the agent may use it as a protocol channel.
+        acknowledgement = ready_socket.recv(16)
+        if acknowledgement != b"GO\n":
+            raise RuntimeError("Launcher did not approve process execution")
+
     os.execvpe(command[0], command, os.environ)
 
 

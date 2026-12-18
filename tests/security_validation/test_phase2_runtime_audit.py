@@ -57,6 +57,8 @@ def require_agent():
 def make_runtime(tmp_path, **kwargs):
     workspace = tmp_path / "live"
     workspace.mkdir()
+    account = require_agent()
+    os.chown(workspace, account.pw_uid, account.pw_gid)
 
     runtime = NodusRuntime(
         agent_id="phase2-security-audit",
@@ -520,6 +522,8 @@ def test_agent_cannot_modify_root_owned_forensic_file(tmp_path):
         jsonl_path=log_file,
     )
     runtime.live_workspace.mkdir()
+    account = require_agent()
+    os.chown(runtime.live_workspace, account.pw_uid, account.pw_gid)
     runtime.start()
     try:
         runtime.forensic.emit(

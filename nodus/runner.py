@@ -18,6 +18,7 @@ from nodus.enforcement.kernel_confinement import (
 from nodus.enforcement.staging import StagingSession
 from nodus.policy.engine import PolicyConfig, evaluate_event
 from nodus.telemetry.forensic_log import ForensicEventWriter
+from nodus.workspace import WorkspaceManager, WorkspaceTransaction
 
 
 class NodusRuntime:
@@ -68,6 +69,10 @@ class NodusRuntime:
         self.agent_user = "nodus-agent"
         self.agent_launcher: AgentLauncher | None = None
         self.agent_processes: list[AgentProcess] = []
+        self.workspace_manager: WorkspaceManager | None = None
+        self.workspace_transaction = WorkspaceTransaction()
+        self.workspace_session = None
+        self.agent_workspace: Path | None = None
         self._prev_sigint: Any = None
         self._prev_sigterm: Any = None
 
@@ -79,6 +84,16 @@ class NodusRuntime:
         if self.active:
             return
         self.staging.start()
+        self.agent_launcher = AgentLauncher(
+            self.agent_user, max_pids=self.boundary_config.max_pids
+        )
+        self.workspace_manager = WorkspaceManager()
+        self.workspace_session = self.workspace_manager.create(
+            self.live_workspace,
+            self.agent_launcher.account.pw_uid,
+            self.agent_launcher.account.pw_gid,
+        )
+        self.agent_workspace = self.workspace_session.workspace
         self.dmz.activate()
         caps = self.kernel.activate()
         self.active = True
@@ -89,7 +104,9 @@ class NodusRuntime:
         self.forensic.log_run_start(
             agent_id=self.agent_id,
             details={
-                "workspace": str(self.live_workspace),
+                "workspace": str(self.agent_workspace),
+                "source_workspace": str(self.live_workspace),
+                "workspace_session_id": self.workspace_session.session_id,
                 "scratch_dir": str(self.staging.scratch_dir),
                 "landlock_sysfs_present": caps.get("landlock_sysfs_present"),
             },
@@ -209,13 +226,9 @@ class NodusRuntime:
 
         def launch_in_stage(stage_dir: Path, operation_id: str) -> AgentProcess:
             os.chmod(stage_dir, 0o711)
-            workspace = stage_dir / f"agent-{operation_id}"
-            workspace.mkdir(mode=0o700)
-            os.chown(
-                workspace,
-                self.agent_launcher.account.pw_uid,
-                self.agent_launcher.account.pw_gid,
-            )
+            workspace = self.agent_workspace
+            if workspace is None:
+                raise RuntimeError("isolated project workspace is unavailable")
             process = self.agent_launcher.launch(
                 argv, cwd=workspace, env=env,
                 stdin=stdin, stdout=stdout, stderr=stderr,
@@ -381,6 +394,8 @@ class NodusRuntime:
                 )
 
         self.agent_processes.clear()
+        if self.workspace_session is not None:
+            self.workspace_transaction.recover(self.workspace_session)
         self.staging.stop_and_revert()
         self.dmz.deactivate_and_revert(reason=reason)
         self.kernel.deactivate_and_revert(reason=reason)
@@ -398,6 +413,24 @@ class NodusRuntime:
         if self._prev_sigterm is not None:
             signal.signal(signal.SIGTERM, self._prev_sigterm)
             self._prev_sigterm = None
+
+    def review_workspace(self):
+        if self.workspace_session is None:
+            raise RuntimeError("no workspace session is active")
+        self.workspace_transaction.recover(self.workspace_session)
+        return self.workspace_transaction.review(self.workspace_session)
+
+    def apply_workspace_changes(self, approved_digest: str):
+        if self.workspace_session is None:
+            raise RuntimeError("no workspace session is active")
+        self.workspace_transaction.recover(self.workspace_session)
+        return self.workspace_transaction.apply(self.workspace_session, approved_digest)
+
+    def destroy_workspace(self) -> None:
+        if self.workspace_session is not None and self.workspace_manager is not None:
+            self.workspace_manager.destroy(self.workspace_session)
+            self.workspace_session = None
+            self.agent_workspace = None
 
     def __enter__(self) -> "NodusRuntime":
         self.start()

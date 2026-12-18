@@ -19,6 +19,7 @@ def test_runtime_launches_and_cleans_up_agent(tmp_path: Path):
 
     live_workspace = tmp_path / "live"
     live_workspace.mkdir()
+    os.chown(live_workspace, account.pw_uid, account.pw_gid)
     runtime = NodusRuntime(
         agent_id="runtime-launcher-test",
         live_workspace=live_workspace,

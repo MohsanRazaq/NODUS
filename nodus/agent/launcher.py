@@ -165,7 +165,7 @@ class AgentProcess:
 
         subprocess.run(
             [self.systemctl_path, "kill", "--signal=SIGTERM",
-             "--kill-whom=all", self.unit_name],
+            "--kill-whom=all", self.unit_name],
             check=False,
             capture_output=True,
             text=True,
@@ -191,7 +191,7 @@ class AgentProcess:
         if members:
             subprocess.run(
                 [self.systemctl_path, "kill", "--signal=SIGKILL",
-                 "--kill-whom=all", self.unit_name],
+                "--kill-whom=all", self.unit_name],
                 check=False,
                 capture_output=True,
                 text=True,
@@ -232,8 +232,7 @@ class AgentProcess:
 
 
 class AgentLauncher:
-    """Launch an untrusted Linux agent as a dedicated unprivileged account.
-
+    """
     The launcher requires root so it can set the target UID/GID and clear
     supplementary groups. `setpriv` applies PR_SET_NO_NEW_PRIVS before exec.
     No shell is involved and the caller's environment is not inherited.
@@ -439,7 +438,7 @@ class AgentLauncher:
         service_argv = [
             self.systemd_run_path,
             "--service-type=exec",
-            "--pipe",
+            "--pty",
             "--wait",
             "--collect",
             "--quiet",
@@ -453,10 +452,17 @@ class AgentLauncher:
             *wrapped_argv,
         ]
 
-        # A filesystem Unix socket replaces the inherited-FD handshake:
-        # transient services do not inherit arbitrary launcher descriptors.
-        ready_socket_path = working_directory / (
-            f".nodus-ready-{uuid.uuid4().hex}.sock"
+        ready_socket_dir = Path("/run/nodus")
+        ready_socket_dir.mkdir(mode=0o711, exist_ok=True)
+        directory_stat = ready_socket_dir.lstat()
+
+        if not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_uid != 0:
+            raise PermissionError("Unsafe NODUS readiness socket directory")
+
+        os.chmod(ready_socket_dir, 0o711)
+
+        ready_socket_path = ready_socket_dir / (
+            f"{uuid.uuid4().hex}.sock"
         )
         ready_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         ready_server.bind(str(ready_socket_path))
@@ -470,8 +476,6 @@ class AgentLauncher:
         ready_server.settimeout(8.0)
         child_env["NODUS_LANDLOCK_READY_SOCKET"] = str(ready_socket_path)
 
-        # systemd-run is a client of the system manager. Its Popen environment
-        # is not automatically inherited by the transient service.
         service_argv.insert(
             service_argv.index("--"),
             f"--setenv=NODUS_LANDLOCK_READY_SOCKET={ready_socket_path}",
@@ -494,28 +498,56 @@ class AgentLauncher:
             ready_socket_path.unlink(missing_ok=True)
             raise
 
+        connection = None
         try:
-            try:
-                connection, _ = ready_server.accept()
-                with connection:
-                    received = bytearray()
-                    while len(received) < 128:
-                        chunk = connection.recv(128 - len(received))
-                        if not chunk:
-                            break
-                        received.extend(chunk)
-                        if b"\n" in received:
-                            break
-                    handshake = received.decode(
-                        "ascii", errors="replace"
-                    )
-            except socket.timeout:
-                handshake = ""
+            connection, _ = ready_server.accept()
+            connection.settimeout(5)
+
+            received = bytearray()
+            while len(received) < 128:
+                chunk = connection.recv(128 - len(received))
+                if not chunk:
+                    break
+                received.extend(chunk)
+                if b"\n" in received:
+                    break
+
+            handshake = received.decode("ascii", errors="strict")
+        except (socket.timeout, UnicodeDecodeError):
+            handshake = ""
         finally:
             ready_server.close()
             ready_socket_path.unlink(missing_ok=True)
 
-        if not handshake.startswith("LANDLOCK_READY:") or not handshake.endswith("\n"):
+        handshake_fields = handshake.rstrip("\n").split(":")
+        try:
+            if len(handshake_fields) != 7:
+                raise ValueError("Invalid handshake field count")
+
+            marker, abi, handshake_pid, starttime, euid, egid, nnp = (
+                handshake_fields
+            )
+            abi = int(abi)
+            agent_pid = int(handshake_pid)
+            expected_starttime = int(starttime)
+            euid = int(euid)
+            egid = int(egid)
+
+            if (
+                marker != "LANDLOCK_READY"
+                or abi < 1
+                or agent_pid <= 1
+                or expected_starttime <= 0
+                or euid != self.account.pw_uid
+                or egid != self.account.pw_gid
+                or nnp != "1"
+                or not handshake.endswith("\n")
+            ):
+                raise ValueError("Invalid process security identity")
+        except (ValueError, TypeError):
+            if connection is not None:
+                connection.close()
+                connection = None
             _stop_unit(self.systemctl_path, unit_name)
             try:
                 process.wait(timeout=5)
@@ -523,9 +555,9 @@ class AgentLauncher:
                 process.kill()
                 process.wait()
             raise RuntimeError(
-                "Agent launch rejected: service bootstrap did not confirm "
-                "successful Landlock enforcement"
+                "Agent launch rejected: invalid Landlock readiness identity"
             )
+
 
         try:
             unit_result = subprocess.run(
@@ -551,9 +583,11 @@ class AgentLauncher:
 
             control_group = unit_fields.get("ControlGroup", "")
             tasks_max = unit_fields.get("TasksMax", "")
-            agent_pid = int(unit_fields.get("MainPID", "0"))
-            if agent_pid <= 1:
-                raise RuntimeError("systemd did not report a valid agent MainPID")
+            systemd_pid = int(unit_fields.get("MainPID", "0"))
+            if systemd_pid != agent_pid:
+                raise RuntimeError(
+                    "systemd MainPID does not match the verified bootstrap PID"
+                )
 
             if not control_group.startswith("/"):
                 raise RuntimeError("systemd did not provide a valid cgroup path")
@@ -628,19 +662,16 @@ class AgentLauncher:
                     break
                 time.sleep(0.01)
 
-            if identity is None:
-                return_code = process.poll()
-                _stop_unit(self.systemctl_path, unit_name)
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
+            if identity != (agent_pid, expected_starttime):
                 raise RuntimeError(
-                    "Agent failed launch verification: expected effective "
-                    f"UID/GID {self.account.pw_uid}/{self.account.pw_gid} and "
-                    f"NoNewPrivs: 1 (returncode={return_code})"
+                    "Agent process identity does not match the bootstrap handshake"
                 )
+            assert identity is not None
+
+            assert connection is not None
+            connection.sendall(b"GO\n")
+            connection.close()
+            connection = None
 
             return AgentProcess(
                 process=process,
@@ -655,8 +686,9 @@ class AgentLauncher:
                 max_pids=self.max_pids,
             )
         except Exception:
-            # The leader may have exited while descendants remain.
-            # Always clean up the complete transient service.
+            if connection is not None:
+                connection.close()
+
             try:
                 _stop_unit(self.systemctl_path, unit_name)
             finally:

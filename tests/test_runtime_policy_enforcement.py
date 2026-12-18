@@ -27,6 +27,8 @@ def test_denied_executable_never_reaches_launcher(tmp_path, monkeypatch):
 
     live_workspace = tmp_path / "live"
     live_workspace.mkdir()
+    account = _require_agent_account()
+    os.chown(live_workspace, account.pw_uid, account.pw_gid)
 
     runtime = NodusRuntime(
         agent_id="policy-denial-test",
@@ -76,6 +78,8 @@ def test_allowed_agent_has_actual_process_identity_in_forensic_log(tmp_path):
 
     live_workspace = tmp_path / "live"
     live_workspace.mkdir()
+    account = _require_agent_account()
+    os.chown(live_workspace, account.pw_uid, account.pw_gid)
 
     runtime = NodusRuntime(
         agent_id="policy-allow-test",
@@ -126,6 +130,8 @@ def test_runtime_shutdown_terminates_agent_and_descendant(tmp_path):
 
     live_workspace = tmp_path / "live"
     live_workspace.mkdir()
+    account = _require_agent_account()
+    os.chown(live_workspace, account.pw_uid, account.pw_gid)
 
     runtime = NodusRuntime(
         agent_id="runtime-descendant-test",
