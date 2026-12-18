@@ -1,80 +1,241 @@
 # NODUS
 
-**Linux runtime security monitoring and OS-level containment for autonomous AI agents.**
+<div align="center">
 
-NODUS is a Python runtime-security project that connects agent operations with Linux process activity, evaluates deterministic security policies, records forensic events, and launches untrusted agent workloads inside an OS-managed containment boundary.
+<img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=700&size=25&duration=2800&pause=900&color=38BDF8&center=true&vCenter=true&width=850&lines=Linux+Runtime+Security;Autonomous+AI+Agent+Containment;Deterministic+Security+Enforcement;Connecting+AI+Operations+to+OS+Security" alt="NODUS animated introduction" />
 
-The design does not trust an agent to enforce its own restrictions. Agent instrumentation supplies context; Linux controls provide the enforcement boundary.
+### Linux Runtime Security & OS-Level Containment for Autonomous AI Agents
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
-[![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](https://www.kernel.org/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![Linux](https://img.shields.io/badge/Platform-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://www.kernel.org/)
+[![Security](https://img.shields.io/badge/Focus-AI%20Agent%20Security-red?style=for-the-badge)](#)
+[![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
+
+[![GitHub Stars](https://img.shields.io/github/stars/MohsanRazaq/NODUS?style=social)](https://github.com/MohsanRazaq/NODUS/stargazers)
+[![GitHub Forks](https://img.shields.io/github/forks/MohsanRazaq/NODUS?style=social)](https://github.com/MohsanRazaq/NODUS/network/members)
+[![GitHub Issues](https://img.shields.io/github/issues/MohsanRazaq/NODUS)](https://github.com/MohsanRazaq/NODUS/issues)
+
+**Independent security enforcement for autonomous AI workloads.**
+
+</div>
 
 ---
 
-## What NODUS currently does
+## What is NODUS?
 
-- **Process monitoring:** Reads Linux `/proc`, tracks process identities using `(PID, starttime_ticks)`, and detects process creation, exit, replacement, and changes in process ancestry.
-- **Agent/process correlation:** Associates agent operation context with process lineage and time windows. Events that cannot be attributed confidently remain explicitly uncorrelated.
-- **Deterministic policy evaluation:** Evaluates operations through a policy gate and records policy decisions separately from observed operating-system outcomes.
-- **Workspace staging and reversion:** Stages supported workspace actions and reverts temporary session state when the runtime stops.
-- **Agent isolation:** Launches agent commands through transient systemd service units under a dedicated, unprivileged `nodus-agent` account.
-- **Kernel-enforced restrictions:** Applies `NoNewPrivs`, Landlock filesystem rules, systemd network denial, and cgroup process limits. The launcher verifies key runtime properties rather than assuming requested settings were applied.
-- **Forensic records:** Writes structured JSONL events, including process identity, policy decision, enforcement outcome, correlation status, and uncertainty indicators.
+NODUS is a Linux-based runtime security system designed to monitor, control and contain autonomous AI agents at the operating-system level.
 
-NODUS is an actively developed prototype. These capabilities do not guarantee that every malicious action or prompt injection can be detected or prevented.
+As AI agents gain the ability to execute terminal commands, create processes, access files and interact with system resources, application-level restrictions alone are not sufficient.
+
+NODUS introduces an independent security layer between AI agents and the operating system.
+
+> **Core principle: Never trust an AI agent to enforce its own security boundaries.**
+
+Agent instrumentation provides operational context. Deterministic policies make security decisions. Linux kernel and system-level controls provide enforcement.
+
+## Why NODUS?
+
+Traditional agent frameworks primarily rely on application-level permissions, tool restrictions and instructions given to the model.
+
+NODUS takes a different approach.
+
+It connects agent operations to actual Linux process activity and uses operating-system mechanisms to establish runtime boundaries.
+
+<div align="center">
+
+| Security layer | NODUS capability |
+|:---:|---|
+| **Visibility** | Linux `/proc` process monitoring |
+| **Attribution** | Agent-to-process correlation |
+| **Decision** | Deterministic security policies |
+| **Isolation** | Dedicated unprivileged agent execution |
+| **Filesystem** | Landlock restrictions |
+| **Network** | systemd network denial |
+| **Containment** | cgroup process limits |
+| **Forensics** | Structured JSONL security events |
+
+</div>
+
+## Key capabilities
+
+### 1. Process Intelligence
+
+- Tracks Linux process identities using `(PID, starttime_ticks)`.
+- Detects process creation and termination.
+- Detects PID replacement and reuse.
+- Reconstructs process ancestry.
+- Identifies detached and reparented processes.
+
+### 2. Agent-to-OS Correlation
+
+- Tracks agent operation context.
+- Associates operations with process identities and execution timelines.
+- Uses process lineage to improve attribution.
+- Preserves uncertainty when attribution is not reliable.
+
+### 3. Deterministic Security Engine
+
+- Evaluates operations through explicit security policies.
+- Separates policy decisions from observed OS outcomes.
+- Records enforcement results.
+- Does not depend on an AI model to make the final security decision.
+
+### 4. OS-Level Containment
+
+- Dedicated unprivileged `nodus-agent` account.
+- `NoNewPrivs` enforcement.
+- Landlock filesystem restrictions.
+- systemd network denial.
+- cgroup-based process containment.
+- Managed process lifecycle and descendant cleanup.
+
+### 5. Forensic Event Recording
+
+Structured JSONL records preserve relevant runtime information, including:
+
+- Process identity.
+- Agent operation context.
+- Policy decisions.
+- Enforcement outcomes.
+- Correlation status.
+- Attribution uncertainty.
+
+---
 
 ## Architecture
 
+NODUS follows a layered runtime-security architecture.
+
 ```mermaid
 flowchart TD
-    App["Embedding application"] --> Runtime["NodusRuntime"]
-    Runtime --> Gate["Deterministic policy gate"]
-    Runtime --> Stage["Workspace staging and revert"]
-    Runtime --> Launcher["AgentLauncher"]
-    Launcher --> Systemd["Transient systemd service"]
-    Systemd --> Agent["Unprivileged agent process"]
-    Systemd --> Controls["NoNewPrivs · Landlock · cgroup · network restriction"]
-    Agent --> Proc["Linux /proc process telemetry"]
-    Runtime --> Correlation["Operation and process correlation"]
+    App["Embedding Application"]
+    Runtime["NodusRuntime"]
+    Policy["Deterministic Policy Engine"]
+    Stage["Workspace Staging"]
+    Launcher["Agent Launcher"]
+    Systemd["Transient systemd Service"]
+    Agent["Unprivileged AI Agent"]
+    Landlock["Landlock Filesystem Rules"]
+    Network["Network Restrictions"]
+    Cgroup["cgroup Process Containment"]
+    Proc["Linux /proc Monitoring"]
+    Correlation["Agent / Process Correlation"]
+    Events["Forensic JSONL Events"]
+
+    App --> Runtime
+    Runtime --> Policy
+    Runtime --> Stage
+    Runtime --> Launcher
+    Launcher --> Systemd
+    Systemd --> Agent
+    Systemd --> Landlock
+    Systemd --> Network
+    Systemd --> Cgroup
+    Agent --> Proc
     Proc --> Correlation
-    Gate --> Events["Forensic JSONL events"]
+    Runtime --> Correlation
+    Policy --> Events
     Correlation --> Events
 ```
 
-### Important enforcement details
+### Security enforcement model
 
-| Control | Current implementation |
+| Control | Implementation |
 |---|---|
-| Privilege separation | Dedicated non-root `nodus-agent` account; supplementary groups cleared |
-| Privilege escalation reduction | `setpriv --no-new-privs`; resulting process state is verified |
-| Filesystem confinement | Landlock rules applied by the trusted host bootstrap |
-| Network restriction | systemd `IPAddressDeny=any` for the isolated agent service |
-| Process containment | systemd service cgroup, `TasksMax`, and verified cgroup `pids.max` |
-| Lifecycle cleanup | Stops the service cgroup, including remaining descendants, when the managed agent is terminated |
+| Privilege separation | Dedicated non-root account |
+| Privilege escalation reduction | `setpriv --no-new-privs` |
+| Filesystem confinement | Landlock |
+| Network restriction | systemd `IPAddressDeny=any` |
+| Process containment | systemd service cgroup |
+| Process limits | `TasksMax` and cgroup `pids.max` |
+| Lifecycle cleanup | Managed service and descendant cleanup |
 
-The current isolated-agent launch profile denies outbound network traffic. It is not a configurable per-destination network allowlist.
+> [!IMPORTANT]
+> Strict executable allowlisting is not yet implemented. Runtime directories currently receive Landlock execution permission. The approved-executable rule therefore does not prevent all other executables from running. The systemd profile separately blocks Bash, but this is not a general child-process execution restriction.
 
-Landlock rules allow the agent to read required runtime paths and constrain filesystem access to the configured workspace and approved executable. Review the implementation and host requirements before using workloads that need additional filesystem or network access.
+---
 
-## Requirements and platform support
+## Project Status & Verification
 
-The isolated agent launcher currently requires:
+<div align="center">
 
-- Linux.
-- Python 3.10 or newer.
-- systemd system manager version 243 or newer.
-- Unified cgroup v2 with the `pids` controller.
-- Landlock ABI 1 or newer.
-- `systemd-run`, `systemctl`, and util-linux `setpriv`.
-- Root privileges for the NODUS launcher to configure and verify the unprivileged agent process.
-- A dedicated non-root `nodus-agent` account (the installer can create it).
+| Project metric | Current recorded status |
+|:---|:---:|
+| Development stage | Active prototype |
+| Primary platform | Ubuntu Linux |
+| Python CI matrix | 3.10 – 3.13 |
+| Previous automated test baseline | **85 passed** |
+| Previously verified CI jobs | **4 passed** |
+| Process monitoring | Implemented |
+| Agent/process correlation | Implemented |
+| Deterministic policy engine | Implemented |
+| Landlock integration | Implemented |
+| systemd network restrictions | Implemented |
+| cgroup containment | Implemented |
+| Strict executable allowlisting | In progress |
+| Privileged host-level CI | Outstanding |
 
-**Platform status:** Ubuntu is the current development and tested installation environment. Debian, Fedora, Arch Linux, and other systemd-based distributions are candidate targets, not certified platforms.
+</div>
 
-A successful preflight checks required capabilities; it does not replace CI and real-host validation on each distribution.
+**Test-count note:** 85 passed is a previously recorded local baseline, not a claim about the latest test run. Check the current GitHub Actions results and rerun the local suite before publishing a new test count.
 
-The `/proc` monitoring components may work on Linux systems where the isolated agent launcher is unsupported. Monitoring portability and enforcement portability are not the same thing.
+[![View GitHub Actions](https://img.shields.io/badge/View-GitHub%20Actions-2088FF?style=for-the-badge&logo=githubactions&logoColor=white)](https://github.com/MohsanRazaq/NODUS/actions)
+
+### Implementation status
+
+<details>
+<summary><strong>Implemented components</strong></summary>
+
+- Linux process monitoring and identity tracking.
+- Process-tree reconstruction.
+- Detached and reparented process detection.
+- Agent operation tracking and correlation.
+- Deterministic policy evaluation.
+- Forensic JSONL logging.
+- Workspace staging and runtime reversion.
+- Isolated agent launch through transient systemd services.
+- Dedicated unprivileged agent account.
+- `NoNewPrivs` enforcement and verification.
+- Landlock filesystem restrictions.
+- systemd network denial.
+- cgroup process limits and descendant cleanup.
+- Linux capability preflight.
+- Installation tooling.
+- GitHub Actions Python-version CI.
+
+</details>
+
+<details>
+<summary><strong>Active development</strong></summary>
+
+- Strict executable confinement.
+- General child-process execution policy.
+- Privileged host-level enforcement validation.
+- Additional Linux distribution compatibility.
+- Broader terminal-based AI tool integration.
+- Additional runtime telemetry.
+- Optional eBPF monitoring.
+- Optional local ML anomaly detection.
+
+</details>
+
+## Runtime Requirements
+
+| Component | Requirement |
+|---|---|
+| Operating system | Linux |
+| Python | 3.10+ |
+| systemd | 243+ |
+| cgroup | Unified cgroup v2 |
+| cgroup controller | `pids` |
+| Landlock | ABI 1+ |
+| System utilities | `systemd-run`, `systemctl`, `setpriv` |
+| Privilege separation | Dedicated `nodus-agent` account |
+| Launcher setup | Root privileges |
+
+**Platform status:** Ubuntu is the current development and tested environment. Other distributions are not yet certified.
+
+---
 
 ## Installation
 
@@ -85,84 +246,84 @@ git clone https://github.com/MohsanRazaq/NODUS.git
 cd NODUS
 ```
 
-Run the installer on a test VM or a Linux host you administer:
+Run the installer on a test VM or Linux host you administer:
 
 ```bash
 sudo ./scripts/install_nodus.sh
 ```
 
-The installer:
-
-- Installs the Python package into `/opt/nodus/venv`.
-- Installs the trusted Landlock bootstrap at `/usr/local/lib/nodus/landlock_bootstrap.py`.
-- Creates the `nodus-agent` system account if it does not exist.
-- Creates baseline runtime directories under `/var/lib/nodus`.
-- Installs the `nodus` command at `/usr/local/bin/nodus`.
-
-It does not install or upgrade operating-system packages, change systemd configuration, enable cgroup controllers, or create a persistent NODUS daemon. The application embedding NODUS owns the `NodusRuntime` lifecycle.
-
-### Verify the installation
+### Verify installation
 
 ```bash
 nodus version
 sudo nodus preflight --require-runtime
 ```
 
-Machine-readable preflight output:
+Machine-readable preflight:
 
 ```bash
 sudo nodus preflight --json --require-runtime
 ```
 
-The preflight reports detected host capabilities and returns a non-zero status when a required runtime capability is missing.
+The installer:
 
-### Install for development
+- Installs the Python package into `/opt/nodus/venv`.
+- Installs the trusted Landlock bootstrap.
+- Creates the `nodus-agent` account if necessary.
+- Creates baseline runtime directories.
+- Installs the `nodus` administrative command.
 
-For an application-managed Python environment:
+See [Installation Guide](docs/INSTALLATION.md).
+
+## Development Setup
+
+Create a virtual environment:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e ".[dev]"
 ```
 
-The editable package installation does not replace the privileged host installation. The trusted Landlock bootstrap must be installed at the fixed system path used by `AgentLauncher`.
-
-See [docs/INSTALLATION.md](docs/INSTALLATION.md) for the complete installation model.
-
-## Using NODUS
-
-NODUS is a library, not a standalone agent runner or always-on daemon. An embedding application creates and manages a `NodusRuntime`, supplies its agent command, and controls the runtime lifecycle.
-
-The primary runtime implementation is in [nodus/runner.py](nodus/runner.py).
-
-The administrative `nodus` command is for installation diagnostics; it does not start an agent by itself.
-
-The repository also includes a standalone process-monitor CLI:
-
-```bash
-python main.py --interval 5
-python main.py --watch --quiet-noise --jsonl /tmp/nodus-processes.jsonl
-```
-
-Use `python main.py --help` to see available monitoring filters and options.
-
-## Tests
-
-Run the project test suite from the repository root:
+Install development dependencies:
 
 ```bash
 python -m pip install -e ".[dev]"
+```
+
+Run tests:
+
+```bash
 python -m pytest -q
 ```
 
-Some runtime security tests are environment-dependent and may be skipped when required privileges, systemd features, or kernel capabilities are unavailable.
+For privileged runtime validation, use an isolated Linux VM and follow [Phase 3 Compatibility](docs/PHASE3_COMPATIBILITY.md).
 
-A passing unit-test run alone does not certify the host's OS-level enforcement.
+> [!NOTE]
+> A passing automated test suite does not independently certify privileged kernel-level enforcement on every host.
 
-For host-level validation, use an isolated Linux VM and follow [docs/PHASE3_COMPATIBILITY.md](docs/PHASE3_COMPATIBILITY.md).
+## Process Monitoring
 
-## Repository layout
+NODUS also includes a standalone process-monitor CLI.
+
+Basic monitoring:
+
+```bash
+python main.py --interval 5
+```
+
+Continuous monitoring with JSONL output:
+
+```bash
+python main.py --watch --quiet-noise --jsonl /tmp/nodus-processes.jsonl
+```
+
+See available options:
+
+```bash
+python main.py --help
+```
+
+## Repository Structure
 
 ```text
 NODUS/
@@ -172,45 +333,69 @@ NODUS/
 │   ├── architecture.md
 │   └── threat-model.md
 ├── nodus/
-│   ├── agent/          # Tracking, correlation, launcher, Landlock bootstrap
-│   ├── enforcement/    # Policy gate, boundary, staging, kernel confinement
-│   ├── monitor/        # /proc reader, process monitor and process-tree analysis
-│   ├── platform/       # Linux capability preflight
-│   ├── policy/         # Deterministic policy evaluation
-│   ├── telemetry/      # Filesystem, network and forensic JSONL events
-│   └── runner.py       # NodusRuntime lifecycle and integration
+│   ├── agent/
+│   ├── enforcement/
+│   ├── monitor/
+│   ├── platform/
+│   ├── policy/
+│   ├── telemetry/
+│   └── runner.py
 ├── scripts/
 │   └── install_nodus.sh
 ├── tests/
-├── main.py             # Standalone process-monitor CLI
+├── main.py
 └── pyproject.toml
 ```
 
-## Current limitations
+## Security Model & Limitations
 
-- Linux kernel compromise and an attacker with unrestricted root control are outside the current threat model.
-- NODUS does not eliminate prompt injection or vulnerabilities in an underlying AI model.
-- The current isolated-agent systemd profile denies all outbound network traffic rather than implementing destination-specific egress policy.
-- Distribution support beyond the tested Ubuntu environment remains unverified.
-- NODUS is not a drop-in security layer for arbitrary agents; applications must integrate its runtime and supply appropriate policies, workspaces, and agent commands.
-- eBPF telemetry and ML-based anomaly detection are future extensions, not prerequisites for the deterministic enforcement path.
+NODUS is an actively developed security prototype, not a guarantee against every attack.
 
-See [docs/threat-model.md](docs/threat-model.md), [docs/architecture.md](docs/architecture.md), and [docs/PHASE3_COMPATIBILITY.md](docs/PHASE3_COMPATIBILITY.md).
+- It does not eliminate prompt injection or vulnerabilities in underlying AI models.
+- Kernel compromise and unrestricted root-level attackers are outside the current threat model.
+- Strict executable allowlisting remains outstanding.
+- Network enforcement currently denies outbound traffic rather than implementing destination-specific allowlists.
+- Compatibility beyond the Ubuntu development environment remains unverified.
+- Applications must integrate the runtime and provide appropriate policies, workspaces and agent commands.
+
+Further reading:
+
+- [Threat Model](docs/threat-model.md)
+- [Architecture](docs/architecture.md)
+- [Installation](docs/INSTALLATION.md)
+- [Compatibility](docs/PHASE3_COMPATIBILITY.md)
 
 ## Roadmap
 
 - [x] Linux process monitoring and process identity tracking.
-- [x] Process-tree reconstruction and detached/reparented process detection.
-- [x] Agent operation tracking and process correlation components.
-- [x] Deterministic policy evaluation and forensic JSONL logging.
+- [x] Process-tree reconstruction and detached process detection.
+- [x] Agent operation tracking and process correlation.
+- [x] Deterministic policy engine.
+- [x] Forensic JSONL logging.
 - [x] Workspace staging and runtime reversion.
-- [x] Isolated agent launch with privilege dropping, NoNewPrivs, Landlock, systemd cgroup limits, and cleanup.
-- [x] Linux capability preflight, package CLI, and installation tooling.
-- [ ] GitHub Actions CI for supported Python versions and Linux capability checks.
-- [ ] CI and real-host integration validation across additional Linux distributions.
-- [ ] Broader agent-framework adapters and additional runtime telemetry.
-- [ ] Optional eBPF and local ML extensions.
+- [x] Isolated agent execution and OS-level containment.
+- [x] Linux capability preflight and installation tooling.
+- [x] GitHub Actions CI across supported Python versions.
+- [ ] Strict executable confinement.
+- [ ] General child-process execution restrictions.
+- [ ] Privileged host-level enforcement validation.
+- [ ] Additional Linux distribution compatibility.
+- [ ] Broader agent-framework adapters.
+- [ ] Optional eBPF telemetry.
+- [ ] Optional local ML extensions.
+
+---
 
 ## License
 
-NODUS is licensed under the MIT License. See [LICENSE](LICENSE).
+NODUS is licensed under the MIT License.
+
+See [LICENSE](LICENSE).
+
+<div align="center">
+
+**NODUS — Independent Runtime Security for Autonomous AI Agents**
+
+[Repository](https://github.com/MohsanRazaq/NODUS) · [Issues](https://github.com/MohsanRazaq/NODUS/issues) · [Actions](https://github.com/MohsanRazaq/NODUS/actions)
+
+</div>
