@@ -151,11 +151,13 @@ class NodusRuntime:
         target_path = event_payload.get("resolved_path") or event_payload.get("raw_path")
         if target_path:
             path_check = self.dmz.check_path(str(target_path))
-            if not path_check["allowed"] and event_payload.get("zone") in {"protected", "canary"}:
+            if not path_check["allowed"]:
                 event_payload = {
                     **event_payload,
                     "zone": path_check["zone"],
                     "resolved_path": path_check.get("resolved_path", str(target_path)),
+                    "boundary_denied": True,
+                    "boundary_reason": path_check["reason"],
                 }
 
         try:

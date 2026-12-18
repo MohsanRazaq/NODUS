@@ -344,6 +344,22 @@ class AgentLauncher:
             raise PermissionError(
                 f"Agent working directory must not be group/world writable: {path}"
             )
+        for root, directories, files in os.walk(path, followlinks=False):
+            entries = [Path(root) / name for name in directories + files]
+
+            for entry in entries:
+                info = entry.lstat()
+
+                if not stat.S_ISDIR(info.st_mode) and info.st_nlink > 1:
+                    raise PermissionError(
+                        f"Workspace contains a hard-linked entry: {entry}"
+                    )
+
+            directories[:] = [
+                name for name in directories
+                if not (Path(root) / name).is_symlink()
+            ]
+
         return path
 
     def launch(
@@ -550,12 +566,27 @@ class AgentLauncher:
                 connection = None
             _stop_unit(self.systemctl_path, unit_name)
             try:
-                process.wait(timeout=5)
+                stdout_data, stderr_data = process.communicate(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.wait()
+                stdout_data, stderr_data = process.communicate()
+
+            diagnostics = []
+            if stdout_data:
+                diagnostics.append(
+                    "stdout: " + stdout_data.decode(errors="replace").strip()
+                )
+            if stderr_data:
+                diagnostics.append(
+                    "stderr: " + stderr_data.decode(errors="replace").strip()
+                )
+
+            detail = "; ".join(item for item in diagnostics if item)
             raise RuntimeError(
                 "Agent launch rejected: invalid Landlock readiness identity"
+                f" (handshake={handshake!r})"
+                + (f"; bootstrap output: {detail}" if detail else
+                   "; bootstrap produced no captured output")
             )
 
 

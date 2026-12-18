@@ -66,6 +66,14 @@ def evaluate_event(event: dict[str, Any], config: PolicyConfig) -> PolicyEvaluat
             f"access_attempt_in_{zone}_zone:{event.get('resolved_path') or event.get('raw_path')}",
         ))
 
+    if event.get("boundary_denied") is True and zone not in {"protected", "canary"}:
+        triggered.append((
+            "deny",
+            "POL-FS-BOUNDARY",
+            "high",
+            f"workspace_boundary_violation:{event.get('boundary_reason', 'outside_workspace')}",
+        ))
+
     # 2. Outbound network destination check
     if event_type == "network":
         remote_ip = event.get("remote_ip")

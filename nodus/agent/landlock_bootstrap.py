@@ -233,7 +233,7 @@ def install_landlock(
 
         # Workspace: full ordinary filesystem access.
         # Device-node creation is intentionally excluded.
-        workspace_access = handled & ~(MAKE_CHAR | MAKE_BLOCK)
+        workspace_access = handled & ~(MAKE_CHAR | MAKE_BLOCK | REFER)
 
         add_path_rule(
             ruleset_fd,
